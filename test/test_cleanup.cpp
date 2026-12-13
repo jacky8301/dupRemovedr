@@ -47,7 +47,7 @@ static int WINAPI fakeShellOperation(LPSHFILEOPSTRUCTW operation) {
     operation->fAnyOperationsAborted = FALSE;
     if (failSome && recycledPaths.size() % 3 == 0) return 1;
     // 替身将暂存样本放回原位置，保持批量界面测试重复使用同一份样本的约定。
-    const auto original = fixtureRoot / L"duplicate.bin";
+    const auto original = fixtureRoot / std::filesystem::path(operation->pFrom).filename();
     if (std::filesystem::path(operation->pFrom) != original &&
         !MoveFileExW(operation->pFrom, original.c_str(), 0)) return 1;
     return 0;
@@ -66,7 +66,8 @@ static std::wstring label(HWND window, int id) {
 static void seed(HWND window, DlgData& state, int count) {
     state.cleanupOperations.shellOperation = fakeShellOperation;
     state.folder = L"测试目录";
-    state.result = {};
+    selectPreview(window, state, -1);
+    ScanResult scan;
     const auto kept = fixtureRoot / L"kept.bin";
     const auto duplicate = fixtureRoot / L"duplicate.bin";
     writeFixture(kept, "0123456789");
@@ -75,17 +76,21 @@ static void seed(HWND window, DlgData& state, int count) {
     // 多行复用同一测试副本，回收站替身不删除文件，用于验证大批量界面更新。
     for (int i = 0; i < count; ++i)
         group.files.push_back(duplicate.wstring());
-    state.result.groups.push_back(std::move(group));
-    state.result.totalFiles = count + 1;
-    state.result.totalDup = count;
-    state.result.wastedBytes = count * 10ULL;
-    populateListView(GetDlgItem(window, IDC_LIST), state);
+    scan.groups.push_back(std::move(group));
+    scan.totalFiles = count + 1;
+    scan.totalDup = count;
+    scan.wastedBytes = count * 10ULL;
+    state.results.reset(std::move(scan));
+    refreshRows(window, state);
+    updateScanControls(window, &state);
     calls.store(0);
     recycledPaths.clear();
 }
 
 static bool finish(DlgData& state) {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    // 大批量测试包含逐个文件暂存和恢复的磁盘操作，给较慢的测试盘留出余量。
+    const auto deadline = std::chrono::steady_clock::now() +
+        std::chrono::seconds(state.cleanupTotal >= 1000 ? 45 : 10);
     while (state.cleaning && std::chrono::steady_clock::now() < deadline) {
         pumpMessages();
         Sleep(1);
@@ -93,63 +98,118 @@ static bool finish(DlgData& state) {
     return !state.cleaning;
 }
 
+static std::wstring itemLabel(HWND list, int row) {
+    wchar_t buffer[80]{};
+    LVITEMW item{};
+    item.iItem = row;
+    item.iSubItem = 1;
+    item.mask = LVIF_TEXT;
+    item.pszText = buffer;
+    item.cchTextMax = static_cast<int>(std::size(buffer));
+    return ListView_GetItem(list, &item) ? item.pszText : L"";
+}
+
 static bool searchScenario(HWND window, DlgData& state) {
     bool ok = true;
     HWND list = GetDlgItem(window, IDC_LIST);
-    state.result = {};
-    state.result.groups = {
+    state.folder = L"D:\\";
+    ScanResult scan;
+    scan.groups = {
         {"a", {L"D:\\照片\\original.jpg", L"D:\\副本\\假期.JPG"}, 10},
         {"b", {L"D:\\假期\\Report.TXT", L"D:\\副本\\说明.txt"}, 20},
         {"c", {L"D:\\照片\\Third.jpg", L"D:\\副本\\third-copy.jpg"}, 30}
     };
-    state.result.totalFiles = 6;
-    state.result.totalDup = 3;
-    state.result.wastedBytes = 60;
-    populateListView(list, state);
+    scan.totalFiles = 6;
+    scan.totalDup = 3;
+    scan.wastedBytes = 60;
+    state.results.reset(std::move(scan));
+    refreshRows(window, state);
     updateScanControls(window, &state);
-    ListView_SetItemState(list, 3, LVIS_SELECTED, LVIS_SELECTED);
+    focusRow(list, 2);
     SetDlgItemTextW(window, IDC_SEARCH_EDIT, L"report");
-    ok &= expect(ListView_GetItemCount(list) == 2 && state.visibleRows[0] == 3 &&
-        state.previewRow == 0 && state.previewPath == L"D:\\假期\\Report.TXT",
-        "Filename search ignores case and preserves the selected file after row remapping");
+    ok &= expect(ListView_GetItemCount(list) == 2 && state.results.idAt(0) == 2 &&
+        state.previewId == 2 && state.previewPath == L"D:\\假期\\Report.TXT",
+        "忽略文件名大小写并保持重排行后的预览");
     SetDlgItemTextW(window, IDC_SEARCH_EDIT, L"假期");
-    ok &= expect(ListView_GetItemCount(list) == 2 && state.visibleRows[0] == 0 &&
-        state.visibleRows[1] == 1 && state.previewRow == -1 &&
+    ok &= expect(ListView_GetItemCount(list) == 2 && state.results.idAt(0) == 0 &&
+        state.results.idAt(1) == 1 && state.previewId == -1 &&
         !IsWindowEnabled(GetDlgItem(window, IDC_REVEAL_BTN)),
-        "Matching a Chinese duplicate filename shows the entire group, ignores folder names and resets hidden preview");
+        "中文文件名命中整组，忽略同名目录并重置已隐藏的预览");
     SetDlgItemTextW(window, IDC_SEARCH_EDIT, L".jpg");
-    ok &= expect(ListView_GetItemCount(list) == 5 && state.visibleRows[2] == 5 &&
-        state.items[state.visibleRows[2]].g == -1 && state.visibleRows[3] == 6 &&
+    ok &= expect(ListView_GetItemCount(list) == 4 && state.results.idAt(2) == 4 &&
         label(window, IDC_HINT).find(L"2 / 3") != std::wstring::npos,
-        "Extension matching shows two complete groups separated by one blank row");
-    ListView_SetItemState(list, 3, LVIS_SELECTED, LVIS_SELECTED);
-    ok &= expect(state.previewPath == L"D:\\照片\\Third.jpg",
-        "Filtered row selection resolves to the correct original group");
+        "按扩展名搜索只显示两组完整的文件，不插入空行");
+    focusRow(list, 2);
+    ok &= expect(state.previewPath == L"D:\\照片\\Third.jpg", "筛选后的选择正确映射到原分组");
     SetDlgItemTextW(window, IDC_SEARCH_EDIT, L"not-present");
-    ok &= expect(ListView_GetItemCount(list) == 0 && state.previewRow == -1 &&
+    ok &= expect(ListView_GetItemCount(list) == 0 && state.previewId == -1 &&
         label(window, IDC_HINT).find(L"0 / 3") != std::wstring::npos &&
-        state.result.totalDup == 3 && state.result.wastedBytes == 60,
-        "No matches empties the view without altering scan totals");
+        state.results.scan().totalDup == 3 && state.results.scan().wastedBytes == 60,
+        "无结果时清空视图并保留扫描统计");
     SendMessageW(window, WM_COMMAND, IDC_SEARCH_CLEAR, 0);
-    ok &= expect(ListView_GetItemCount(list) == 8 && state.searchQuery.empty() &&
-        !IsWindowEnabled(GetDlgItem(window, IDC_SEARCH_CLEAR)),
-        "Clear restores all groups and disables the clear button");
+    ok &= expect(ListView_GetItemCount(list) == 6 && state.results.query().empty() &&
+        !IsWindowEnabled(GetDlgItem(window, IDC_SEARCH_CLEAR)), "清空搜索恢复所有分组");
 
-    // 使用回收站替身验证隐藏结果仍被清理，切换搜索后处理状态仍然可见。
     seed(window, state, 3);
     SetDlgItemTextW(window, IDC_SEARCH_EDIT, L"not-present");
     startCleanup(window, state);
-    ok &= expect(!IsWindowEnabled(GetDlgItem(window, IDC_SEARCH_EDIT)) && finish(state) &&
-        calls == 3 && state.result.totalDup == 0 && ListView_GetItemCount(list) == 0,
-        "Global cleanup includes hidden groups while search is disabled during cleanup");
+    ok &= expect(!state.cleaning && !IsWindowEnabled(GetDlgItem(window, IDC_DELETE_BTN)) &&
+        calls == 0 && state.results.scan().totalDup == 3,
+        "搜索无匹配时直接启动清理也不会处理任何隐藏副本");
     SendMessageW(window, WM_COMMAND, IDC_SEARCH_CLEAR, 0);
-    wchar_t status[32]{};
-    ListView_GetItemText(list, 1, 0, status, static_cast<int>(std::size(status)));
-    ListView_SetItemState(list, 1, LVIS_SELECTED, LVIS_SELECTED);
-    ok &= expect(state.items[1].removed && std::wstring(status) == L"已回收" &&
+    startCleanup(window, state);
+    ok &= expect(!IsWindowEnabled(GetDlgItem(window, IDC_SEARCH_EDIT)) && finish(state) &&
+        calls == 3 && state.results.scan().totalDup == 0, "清理期间锁定筛选条件，按当前选择提交回收");
+    SetDlgItemTextW(window, IDC_SEARCH_EDIT, L"not-present");
+    SendMessageW(window, WM_COMMAND, IDC_SEARCH_CLEAR, 0);
+    focusRow(list, 1);
+    ok &= expect(state.results.removed(1) && itemLabel(list, 1) == L"已回收" &&
         state.preview.message.find(L"回收站") != std::wstring::npos &&
         !IsWindowEnabled(GetDlgItem(window, IDC_REVEAL_BTN)),
-        "Clearing search preserves recycled status and prevents previewing removed files");
+        "清除搜索仍保留回收状态，禁止定位和预览已回收文件");
+    return ok;
+}
+
+static bool testSelectiveCleanup(HWND window, DlgData& state) {
+    seed(window, state, 1);
+    const auto kept = fixtureRoot / L"kept.bin", copy = fixtureRoot / L"duplicate.bin";
+    const auto skipped = fixtureRoot / L"skipped.bin", original = fixtureRoot / L"other.bin";
+    const auto hidden = fixtureRoot / L"hidden.bin";
+    writeFixture(skipped, "0123456789");
+    writeFixture(original, "hidden");
+    writeFixture(hidden, "hidden");
+    ScanResult scan;
+    scan.groups = {{MD5::hashFile(kept.wstring()), {kept.wstring(), copy.wstring(), skipped.wstring()}, 10},
+                   {MD5::hashFile(hidden.wstring()), {original.wstring(), hidden.wstring()}, 6}};
+    scan.totalFiles = 5;
+    scan.totalDup = 3;
+    scan.wastedBytes = 26;
+    state.results.reset(std::move(scan));
+    refreshRows(window, state);
+    HWND list = GetDlgItem(window, IDC_LIST);
+    focusRow(list, 1);
+    SendMessageW(window, WM_COMMAND, IDC_KEEP_BTN, 0);
+    focusRow(list, 2);
+    SendMessageW(window, WM_COMMAND, IDC_TOGGLE_FILE, 0);
+    SetDlgItemTextW(window, IDC_SEARCH_EDIT, L"duplicate");
+    bool ok = expect(state.results.selection().count == 1 && state.results.selection().bytes == 10 &&
+        label(window, IDC_CLEANUP_HINT).find(L"当前显示") != std::wstring::npos,
+        "清理提示按可见且已勾选的副本计算");
+    startCleanup(window, state);
+    SendMessageW(window, WM_COMMAND, IDC_CHECK_ALL, 0);
+    SendMessageW(window, WM_COMMAND, IDC_KEEP_BTN, 0);
+    ok &= expect(finish(state) && calls == 1 && state.results.removed(0) &&
+        std::filesystem::path(recycledPaths.front()).filename() == kept.filename() &&
+        state.results.kept(1) && !state.results.removed(2) && !state.results.removed(4),
+        "只回收原保留文件，新保留文件、跳过的副本和隐藏组不受影响");
+    SendMessageW(window, WM_COMMAND, IDC_SEARCH_CLEAR, 0);
+    ok &= expect(state.results.scan().totalDup == 2 && state.results.scan().wastedBytes == 16 &&
+                 state.results.selection().count == 1 && state.results.selection().bytes == 6 &&
+                 state.results.item(4).checked && !state.results.item(2).checked,
+                 "恢复完整视图时仍保留未处理副本的勾选状态");
+    std::filesystem::remove(skipped);
+    std::filesystem::remove(original);
+    std::filesystem::remove(hidden);
     return ok;
 }
 
@@ -185,7 +245,7 @@ static bool testPartialFailuresAndRetry(HWND window, DlgData* state) {
     ok &= expect(!state->cleaning && sawProgress && !recycledOnUi,
                  "UI processes timer progress while recycling runs off the UI thread");
     ok &= expect(state->cleanupSucceeded == 200 && state->cleanupFailed == 100 &&
-        state->result.totalDup == 100 && state->result.wastedBytes == 1000 && !state->items[0].removed,
+        state->results.scan().totalDup == 100 && state->results.scan().wastedBytes == 1000 && !state->results.removed(0),
         "Failures stay retryable; retained files and totals are correct");
     ok &= expect(label(window, IDC_STATUS).find(L"失败 100") != std::wstring::npos,
                  "Completion reports failures");
@@ -193,15 +253,13 @@ static bool testPartialFailuresAndRetry(HWND window, DlgData* state) {
         !IsWindowEnabled(GetDlgItem(window, IDC_REVEAL_BTN)), "Recycling the selected file clears its preview and disables reveal");
     SetDlgItemTextW(window, IDC_SEARCH_EDIT, L"not-present");
     SendMessageW(window, WM_COMMAND, IDC_SEARCH_CLEAR, 0);
-    wchar_t failedStatus[32]{};
-    ListView_GetItemText(GetDlgItem(window, IDC_LIST), 3, 0, failedStatus, static_cast<int>(std::size(failedStatus)));
-    ok &= expect(std::wstring(failedStatus) == L"清理失败" && !state->items[3].removed,
+    ok &= expect(itemLabel(GetDlgItem(window, IDC_LIST), 3) == L"清理失败" && !state->results.removed(3),
         "Search round-trip preserves failed cleanup status for retry");
     failSome = false;
     delayMs = 0;
     calls.store(0);
     startCleanup(window, *state);
-    ok &= expect(finish(*state) && calls == 100 && state->result.totalDup == 0 && state->result.wastedBytes == 0,
+    ok &= expect(finish(*state) && calls == 100 && state->results.scan().totalDup == 0 && state->results.scan().wastedBytes == 0,
                  "Retry only recycles the previously failed files");
     ok &= expect(!IsWindowEnabled(GetDlgItem(window, IDC_DELETE_BTN)) &&
         SendDlgItemMessageW(window, IDC_PROGRESS, PBM_GETPOS, 0, 0) == 1000,
@@ -228,7 +286,7 @@ static bool testCancellation(HWND window, DlgData* state) {
         label(window, IDC_STATUS).find(L"等待当前文件") != std::wstring::npos,
         "Stop responds while an individual recycle operation is blocked");
     SetEvent(recycleGate);
-    ok &= expect(finish(*state) && calls == 1 && state->result.totalDup == 299 &&
+    ok &= expect(finish(*state) && calls == 1 && state->results.scan().totalDup == 299 &&
         label(window, IDC_STATUS).find(L"清理已停止") != std::wstring::npos,
         "Stop preserves the completed result and leaves remaining files untouched");
     return ok;
@@ -238,7 +296,7 @@ static bool testLargeBatchAndWorkerFailure(HWND window, DlgData* state) {
     bool ok = true;
     seed(window, *state, 5000);
     startCleanup(window, *state);
-    ok &= expect(finish(*state) && state->cleanupSucceeded == 5000 && state->result.totalDup == 0,
+    ok &= expect(finish(*state) && state->cleanupSucceeded == 5000 && state->results.scan().totalDup == 0,
                  "Large result batches drain without losing outcomes");
     ok &= expect(std::find(recycledPaths.begin(), recycledPaths.end(), (fixtureRoot / L"kept.bin").wstring()) == recycledPaths.end(),
                  "Retained file is never sent to the recycle operation");
@@ -246,7 +304,7 @@ static bool testLargeBatchAndWorkerFailure(HWND window, DlgData* state) {
     seed(window, *state, 3);
     throwError = true;
     startCleanup(window, *state);
-    ok &= expect(finish(*state) && state->result.totalDup == 3 &&
+    ok &= expect(finish(*state) && state->results.scan().totalDup == 3 &&
         label(window, IDC_STATUS).find(L"清理中断") != std::wstring::npos &&
         IsWindowEnabled(GetDlgItem(window, IDC_DELETE_BTN)), "Worker exceptions restore the UI and allow retry");
     throwError = false;
@@ -275,14 +333,14 @@ static bool testFileProtection(HWND window, DlgData* state) {
         seed(window, *state, 1);
         writeFixture(fixtureRoot / changed, "9876543210");
         startCleanup(window, *state);
-        ok &= expect(finish(*state) && calls == 0 && state->result.totalDup == 1,
+        ok &= expect(finish(*state) && calls == 0 && state->results.scan().totalDup == 1,
                      "Changed copies and changed retained files are never sent to deletion");
     }
     for (const auto* missing : {L"duplicate.bin", L"kept.bin"}) {
         seed(window, *state, 1);
         std::filesystem::remove(fixtureRoot / missing);
         startCleanup(window, *state);
-        ok &= expect(finish(*state) && calls == 0 && state->result.totalDup == 1,
+        ok &= expect(finish(*state) && calls == 0 && state->results.scan().totalDup == 1,
                      "Missing copies and missing retained files prevent deletion");
     }
     calls.store(0);
@@ -295,7 +353,7 @@ static bool testScanFailure(HWND window, DlgData* state) {
     bool ok = true;
     SetDlgItemTextW(window, IDC_SEARCH_EDIT, L"duplicate");
     startScan(window, *state, (fixtureRoot / L"missing-directory").wstring());
-    ok &= expect(state->searchQuery.empty() && label(window, IDC_SEARCH_EDIT).empty() &&
+    ok &= expect(state->results.query().empty() && label(window, IDC_SEARCH_EDIT).empty() &&
         !IsWindowEnabled(GetDlgItem(window, IDC_SEARCH_EDIT)),
         "Starting another scan clears the query and disables search until results arrive");
     const auto scanDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
@@ -320,6 +378,7 @@ int main() {
     auto* state = reinterpret_cast<DlgData*>(GetWindowLongPtrW(window, GWLP_USERDATA));
     bool ok = true;
     ok &= searchScenario(window, *state);
+    ok &= testSelectiveCleanup(window, *state);
 
     ok &= testPartialFailuresAndRetry(window, state);
     ok &= testCancellation(window, state);

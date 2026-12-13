@@ -1,6 +1,5 @@
 #include "dialog.h"
 #include <algorithm>
-#include <filesystem>
 #include <stdexcept>
 
 static void cleanupThread(DlgData* d, std::vector<CleanupTask> tasks) {
@@ -53,39 +52,24 @@ void refreshCleanup(HWND hDlg, DlgData& d) {
         failed = d.cleanup.failed;
         file = d.cleanup.file;
     }
-    HWND list = GetDlgItem(hDlg, IDC_LIST);
-    if (count) SendMessageW(list, WM_SETREDRAW, FALSE, 0);
     for (size_t i = 0; i < count; ++i) {
-        auto& ref = d.items[batch[i].row];
-        const int row = d.itemRows[batch[i].row];
+        const int id = static_cast<int>(batch[i].row);
+        d.results.record(id, batch[i].recycled, batch[i].recoveryPath);
         if (batch[i].recycled) {
-            ref.removed = true;
             ++d.cleanupSucceeded;
-            --d.result.totalDup;
-            d.result.wastedBytes -= d.result.groups[ref.g].fileSize;
         } else {
             ++d.cleanupFailed;
-            if (!batch[i].recoveryPath.empty()) {
+            if (!batch[i].recoveryPath.empty())
                 d.cleanupRecoveryPath = batch[i].recoveryPath;
-                // 更新实际位置，用户可以从结果列表定位未能恢复原位的副本。
-                d.result.groups[ref.g].files[ref.f] = batch[i].recoveryPath;
-                auto folder = std::filesystem::path(batch[i].recoveryPath).parent_path().wstring();
-                if (row >= 0) ListView_SetItemText(list, row, 2, folder.data());
-            }
         }
-        ref.status = batch[i].recycled ? L"已回收" :
-            batch[i].recoveryPath.empty() ? L"清理失败" : L"已暂存";
-        if (row >= 0) ListView_SetItemText(list, row, 0, ref.status.data());
-        if ((batch[i].recycled || !batch[i].recoveryPath.empty()) &&
-            row >= 0 && row == d.previewRow)
-            selectPreview(hDlg, d, d.previewRow);
-    }
-    if (count) {
-        SendMessageW(list, WM_SETREDRAW, TRUE, 0);
-        InvalidateRect(list, nullptr, FALSE);
+        if (id == d.previewId)
+            selectPreview(hDlg, d, d.results.rowOf(id));
     }
     d.cleanupApplied += count;
-    setSummary(hDlg, d.result.totalFiles, d.result.totalDup, d.result.wastedBytes);
+    if (count) {
+        setSummary(hDlg, d.results.scan());
+        updateSelection(hDlg, d);
+    }
     const int position = d.cleanupTotal ? static_cast<int>(1000ULL * d.cleanupApplied / d.cleanupTotal) : 0;
     SendDlgItemMessageW(hDlg, IDC_PROGRESS, PBM_SETPOS, position, 0);
     const std::wstring counts = std::to_wstring(d.cleanupApplied) + L" / " + std::to_wstring(d.cleanupTotal) +
@@ -98,6 +82,10 @@ void refreshCleanup(HWND hDlg, DlgData& d) {
     KillTimer(hDlg, CLEANUP_TIMER);
     if (d.worker.joinable()) d.worker.join();
     d.cleaning = false;
+    if (d.results.order() == GroupOrder::Space || d.results.order() == GroupOrder::Copies) {
+        d.results.sortBy(d.results.order(), d.results.reversed());
+        refreshRows(hDlg, d);
+    }
     const wchar_t* status = failed ? L"清理中断 · " :
         d.cleanupApplied < d.cleanupTotal ? L"清理已停止 · " : L"清理完成 · ";
     SetDlgItemTextW(hDlg, IDC_STATUS, (status + counts + (d.cleanupRecoveryPath.empty()
@@ -107,18 +95,10 @@ void refreshCleanup(HWND hDlg, DlgData& d) {
 }
 
 void startCleanup(HWND hDlg, DlgData& d) {
-    if (d.scanning || d.cleaning || d.result.totalDup == 0) return;
+    if (d.busy() || d.results.selection().count == 0) return;
     if (d.worker.joinable()) d.worker.join();
     try {
-        std::vector<CleanupTask> tasks;
-        tasks.reserve(d.result.totalDup);
-        for (size_t row = 0; row < d.items.size(); ++row) {
-            const auto& ref = d.items[row];
-            if (ref.g >= 0 && ref.f > 0 && !ref.removed) {
-                const auto& group = d.result.groups[ref.g];
-                tasks.push_back({row, group.files[ref.f], group.files.front(), group.md5, group.fileSize});
-            }
-        }
+        auto tasks = d.results.tasks();
         if (tasks.empty()) return;
         d.cleanup.outcomes.clear();
         d.cleanup.outcomes.reserve(tasks.size());

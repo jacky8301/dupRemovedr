@@ -2,6 +2,8 @@
 #include <algorithm>
 #include <shellapi.h>
 #include <uxtheme.h>
+#include <windowsx.h>
+#include <gdiplus.h>
 
 #pragma comment(lib, "comctl32.lib")
 
@@ -17,13 +19,11 @@ void requestClose(HWND hDlg, DlgData* d) {
         d->previewLoader.stop();
     }
     if (d && d->cleaning) {
-        d->closeAfterWork = true;
         cancelCleanup(hDlg, *d);
         EnableWindow(GetDlgItem(hDlg, IDC_CLOSE_BTN), FALSE);
         return;
     }
     if (d && d->scanning) {
-        d->closeAfterWork = true;
         cancelScan(hDlg, *d);
         EnableWindow(GetDlgItem(hDlg, IDC_CLOSE_BTN), FALSE);
         return;
@@ -39,14 +39,17 @@ void requestClose(HWND hDlg, DlgData* d) {
 static INT_PTR initializeDialog(HWND hDlg) {
     auto* d = new DlgData();
     SetWindowLongPtrW(hDlg, GWLP_USERDATA, (LONG_PTR)d);
+    Gdiplus::GdiplusStartupInput graphics;
+    Gdiplus::GdiplusStartup(&d->graphicsToken, &graphics, nullptr);
+    BufferedPaintInit();
 
     HINSTANCE hInst = GetModuleHandleW(nullptr);
     HICON hIconBig = static_cast<HICON>(LoadImageW(
         hInst, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
-        GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), 0));
+        GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_SHARED));
     HICON hIconSmall = static_cast<HICON>(LoadImageW(
         hInst, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
-        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0));
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED));
     if (hIconBig)
         SendMessageW(hDlg, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(hIconBig));
     if (hIconSmall)
@@ -56,6 +59,7 @@ static INT_PTR initializeDialog(HWND hDlg) {
     initListView(hList);
     SendDlgItemMessageW(hDlg, IDC_SEARCH_EDIT, EM_SETCUEBANNER, TRUE,
         reinterpret_cast<LPARAM>(L"搜索文件名"));
+    initInput(hDlg, *d);
     initButtonFeedback(hDlg);
     updateFonts(hDlg, *d);
     selectPreview(hDlg, *d, -1);
@@ -72,7 +76,7 @@ static INT_PTR initializeDialog(HWND hDlg) {
         SystemParametersInfoW(SPI_GETWORKAREA, 0, &monitor.rcWork, 0);
     const auto& work = monitor.rcWork;
     const int width = (std::min)(scaled(hDlg, 1160), int(work.right - work.left));
-    const int height = (std::min)(scaled(hDlg, 820), int(work.bottom - work.top));
+    const int height = (std::min)(scaled(hDlg, 830), int(work.bottom - work.top));
     SetWindowPos(hDlg, nullptr,
         work.left + (work.right - work.left - width) / 2,
         work.top + (work.bottom - work.top - height) / 2,
@@ -81,9 +85,9 @@ static INT_PTR initializeDialog(HWND hDlg) {
     setProgressMarquee(hDlg, false);
 
     // 从命令行读取初始扫描目录。
-    int argc; LPWSTR* argv;
-    argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    if (argc >= 2) {
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (argv && argc >= 2) {
         d->folder = argv[1];
         if (d->folder.size() >= 2 &&
             d->folder.front() == L'"' && d->folder.back() == L'"')
@@ -91,13 +95,8 @@ static INT_PTR initializeDialog(HWND hDlg) {
     }
     LocalFree(argv);
 
-    if (d->folder.empty()) {
-        SetDlgItemTextW(hDlg, IDC_FOLDER_PATH, L"尚未选择文件夹");
-        SetDlgItemTextW(hDlg, IDC_STATUS, L"选择文件夹后自动扫描，包含所有子文件夹");
-    } else {
-        startScan(hDlg, *d, d->folder);
-    }
-    updateScanControls(hDlg, d);
+    if (d->folder.empty()) updateScanControls(hDlg, d);
+    else startScan(hDlg, *d, d->folder);
     return TRUE;
 }
 
@@ -114,11 +113,23 @@ INT_PTR CALLBACK DlgProc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp) {
         return handleScanProgress(hDlg, d);
 
     case WM_SCAN_DONE:
-        return handleScanDone(hDlg, d, wp, lp);
+        return handleScanDone(hDlg, d);
+
+    case WM_CHECK_SELECTION:
+        if (d && d->previewId >= 0 && ListView_GetNextItem(GetDlgItem(hDlg, IDC_LIST), -1, LVNI_SELECTED) < 0)
+            selectPreview(hDlg, *d, -1);
+        return TRUE;
 
     case WM_TIMER:
+        if (wp == COPY_TIMER && d) {
+            KillTimer(hDlg, COPY_TIMER);
+            d->copied = false;
+            SetDlgItemTextW(hDlg, IDC_COPY_BTN, L"复制路径");
+            return TRUE;
+        }
         if (wp == CLEANUP_TIMER && d) { refreshCleanup(hDlg, *d); return TRUE; }
         if (wp == PREVIEW_TIMER && d) {
+            if (d->scanning && d->scanReady.load()) return handleScanDone(hDlg, d);
             refreshPreview(hDlg, *d);
             if (d->closeAfterWork && !d->scanning && !d->cleaning) requestClose(hDlg, d);
             return TRUE;
@@ -134,16 +145,37 @@ INT_PTR CALLBACK DlgProc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp) {
         return handleDialogCommand(hDlg, d, wp);
 
     case WM_NOTIFY:
+        if (d && showControlTip(*d, reinterpret_cast<NMHDR*>(lp))) return TRUE;
         return handleListNotification(hDlg, d, lp);
+
+    case WM_DROPFILES:
+        if (d) processDrop(hDlg, *d, reinterpret_cast<HDROP>(wp));
+        DragFinish(reinterpret_cast<HDROP>(wp));
+        return TRUE;
+
+    case WM_CONTEXTMENU:
+        if (d && reinterpret_cast<HWND>(wp) == GetDlgItem(hDlg, IDC_LIST)) {
+            showFileMenu(hDlg, *d, {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
+            return TRUE;
+        }
+        return FALSE;
 
     case WM_CLOSE:
         requestClose(hDlg, d);
         return TRUE;
 
     case WM_DESTROY:
+        if (!d) return TRUE;
         KillTimer(hDlg, PREVIEW_TIMER);
-        delete d;
+        KillTimer(hDlg, COPY_TIMER);
+        KillTimer(hDlg, CLEANUP_TIMER);
+        releaseInput(hDlg, *d);
+        d->cancelled.store(true);
+        if (d->worker.joinable()) d->worker.join();
+        if (d->graphicsToken) Gdiplus::GdiplusShutdown(d->graphicsToken);
+        BufferedPaintUnInit();
         SetWindowLongPtrW(hDlg, GWLP_USERDATA, 0);
+        delete d;
         return TRUE;
     }
     return handleDialogAppearance(hDlg, d, msg, wp, lp);

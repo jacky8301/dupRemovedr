@@ -15,6 +15,8 @@ struct PreviewImage {
     unsigned originalWidth = 0, originalHeight = 0;
     std::vector<unsigned char> pixels;
     std::wstring message;
+    std::wstring modified;
+    bool unsupported = false;
 };
 
 // 单个后台线程合并选择请求；只发布最新图片，不持有任何窗口或控件。

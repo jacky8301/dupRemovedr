@@ -2,13 +2,13 @@
 
 #include "resource.h"
 #include "dialog_style.h"
-#include "scanner.h"
+#include "result_list.h"
 #include "image_preview.h"
-#include "cleanup.h"
 #include <commctrl.h>
 #include <atomic>
 #include <chrono>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -16,8 +16,10 @@
 // 扫描线程通过消息发布进度和结果，清理与预览通过定时器刷新。
 inline constexpr UINT WM_SCAN_PROGRESS = WM_APP;
 inline constexpr UINT WM_SCAN_DONE = WM_APP + 2;
+inline constexpr UINT WM_CHECK_SELECTION = WM_APP + 3;
 inline constexpr UINT_PTR CLEANUP_TIMER = 1;
 inline constexpr UINT_PTR PREVIEW_TIMER = 2;
+inline constexpr UINT_PTR COPY_TIMER = 3;
 
 struct CleanupOutcome {
     size_t row;
@@ -37,15 +39,20 @@ struct CleanupProgress {
 // 对话框及后台任务的共享状态。
 struct DlgData {
     std::wstring    folder;
-    ScanResult      result;
+    ScanOptions     options;
+    ResultList      results;
     std::thread     worker;
-    // 完整结果索引保持稳定，搜索只改变可见行映射；每组第一个文件保留。
-    struct ItemRef { int g; int f; bool removed = false; std::wstring status; };
-    std::vector<ItemRef> items;
-    std::vector<int> visibleRows;
-    std::vector<int> itemRows;
-    std::wstring searchQuery;
+    bool            changingRows = false;
+    bool            dragging = false;
+    IDropTarget*    dropTarget = nullptr;
+    bool            copied = false;
+    HWND            tooltip = nullptr;
+    std::wstring    tipText;
+    int             percent = -1;
     bool            scanning  = false;
+    // 结果由窗口持有，线程结束后再接收，避免将动态分配的指针放入消息队列。
+    std::optional<ScanResult> pendingScan;
+    std::atomic_bool scanReady = false;
     std::wstring    scanError;
     bool            cleaning = false;
     CleanupProgress cleanup;
@@ -66,6 +73,7 @@ struct DlgData {
     HFONT           titleFont = nullptr;
     HFONT           numberFont = nullptr;
     HFONT           headingFont = nullptr;
+    HFONT           heroFont = nullptr;
     HFONT           captionFont = nullptr;
     HFONT           iconFont = nullptr;
     HFONT           smallIconFont = nullptr;
@@ -76,15 +84,20 @@ struct DlgData {
     ImagePreview    previewLoader;
     PreviewImage    preview;
     uint64_t        previewRequest = 0;
-    int             previewRow = -1;
+    int             previewId = -1;
     std::wstring    previewPath;
     HIMAGELIST      rowHeightImages = nullptr;
+    ULONG_PTR       graphicsToken = 0;
+
+    bool busy() const { return scanning || cleaning || closeAfterWork; }
+    bool hasGroups() const { return !results.scan().groups.empty(); }
 
     ~DlgData() {
         DeleteObject(bodyFont);
         DeleteObject(titleFont);
         DeleteObject(numberFont);
         DeleteObject(headingFont);
+        DeleteObject(heroFont);
         DeleteObject(captionFont);
         DeleteObject(iconFont);
         DeleteObject(smallIconFont);
@@ -100,28 +113,41 @@ int scaled(HWND window, int value);
 std::wstring fmtSize(uint64_t bytes);
 void updateFonts(HWND hDlg, DlgData& d);
 void initButtonFeedback(HWND hDlg);
+void initInput(HWND hDlg, DlgData& d);
+void releaseInput(HWND hDlg, DlgData& d);
+void processDrop(HWND hDlg, DlgData& d, HDROP drop);
+bool showControlTip(DlgData& d, NMHDR* message);
 void layoutDialog(HWND hDlg);
 void layoutPreview(HWND hDlg, bool selected);
 void paintDialog(HWND hDlg, DlgData& d, HDC printDC = nullptr);
 void drawButton(const DRAWITEMSTRUCT& item, DlgData& d);
 INT_PTR handleDialogAppearance(HWND hDlg, DlgData* d, UINT msg, WPARAM wp, LPARAM lp);
-void setSummary(HWND hDlg, int files, int duplicates, uint64_t bytes);
+void setSummary(HWND hDlg, const ScanResult& result);
 void setProgressMarquee(HWND hDlg, bool enabled);
 void drawPreview(const DRAWITEMSTRUCT& item, DlgData& d);
 void selectPreview(HWND hDlg, DlgData& d, int row);
 void refreshPreview(HWND hDlg, DlgData& d);
+std::wstring previewDetails(const DlgData& d, bool dimensions);
+void fitPreviewDetails(HWND hDlg, const DlgData& d);
+void updatePreviewControls(HWND hDlg, DlgData& d);
 void revealSelectedFile(HWND hDlg, DlgData& d);
+void copySelectedPath(HWND hDlg, DlgData& d);
 void initListView(HWND hList);
-void filterListView(HWND hList, DlgData& d);
-void populateListView(HWND hList, DlgData& d);
+void refreshRows(HWND hDlg, DlgData& d, bool selectFirst = false);
+void orderResults(HWND hDlg, DlgData& d, GroupOrder order, bool reverse);
+void focusRow(HWND list, int row);
+void showFileMenu(HWND hDlg, DlgData& d, POINT point);
 INT_PTR handleListNotification(HWND hDlg, DlgData* d, LPARAM lp);
 void updateContextMenuState(HWND hDlg, bool busy);
 void updateScanControls(HWND hDlg, DlgData* d);
+void updateSelection(HWND hDlg, DlgData& d);
+void updateOptionLabels(HWND hDlg, const ScanOptions& options);
+std::wstring optionSummary(const ScanOptions& options);
 void cancelScan(HWND hDlg, DlgData& d);
 std::wstring chooseFolder(HWND owner, const std::wstring& initialFolder);
 void startScan(HWND hDlg, DlgData& d, const std::wstring& folder);
 INT_PTR handleScanProgress(HWND hDlg, DlgData* d);
-INT_PTR handleScanDone(HWND hDlg, DlgData* d, WPARAM wp, LPARAM lp);
+INT_PTR handleScanDone(HWND hDlg, DlgData* d);
 void cancelCleanup(HWND hDlg, DlgData& d);
 void refreshCleanup(HWND hDlg, DlgData& d);
 void startCleanup(HWND hDlg, DlgData& d);

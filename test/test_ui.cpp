@@ -2,11 +2,15 @@
 #include "../src/dialog.h"
 #include "test_support.h"
 #include <filesystem>
+#include <fstream>
+#include <shlobj.h>
+#include <wrl/client.h>
 
 #include <gdiplus.h>
 #include <cstdio>
 
-// 先运行 benchmark_scanner 准备数据，再在构建目录运行本测试。
+namespace fs = std::filesystem;
+static fs::path root;
 
 // 测试窗口本身隐藏，只核对子控件的显示状态。
 static bool shown(HWND window, int id) {
@@ -55,6 +59,7 @@ static bool snapshot(HWND window, const wchar_t* filename) {
     DeleteObject(bitmap);
     DeleteDC(memory);
     ReleaseDC(window, screen);
+    if (!fits || !saved) std::printf("截图或布局失败 %ls\n", filename);
     return fits && saved;
 }
 
@@ -67,9 +72,29 @@ static bool waitForPreview(DlgData& state) {
     return state.preview.request == state.previewRequest;
 }
 
+static void clickHeader(HWND list, int column) {
+    HWND header = ListView_GetHeader(list);
+    RECT bounds{};
+    Header_GetItemRect(header, column, &bounds);
+    const auto point = MAKELPARAM((bounds.left + bounds.right) / 2, bounds.bottom / 2);
+    PostMessageW(header, WM_LBUTTONDOWN, MK_LBUTTON, point);
+    PostMessageW(header, WM_LBUTTONUP, 0, point);
+    pumpMessages();
+}
+
+// 仅切换测试线程输入队列的按键状态，不向桌面或其他进程发送按键。
+static void ctrlKey(HWND control, WPARAM key) {
+    BYTE original[256]{}, pressed[256]{};
+    GetKeyboardState(original);
+    pressed[VK_CONTROL] = 0x80;
+    SetKeyboardState(pressed);
+    SendMessageW(control, WM_KEYDOWN, key, 1);
+    SetKeyboardState(original);
+}
+
 static bool previewScenario(HWND window, DlgData& state) {
     // 生成几何测试图，便于肉眼核对宽高比、颜色和预览位置。
-    const auto path = std::filesystem::current_path() / L"ui-preview-sample.png";
+    const auto path = root / L"山间日落.png";
     const CLSID png = {0x557cf406, 0x1a04, 0x11d3, {0x9a, 0x73, 0x00, 0x00, 0xf8, 0x1e, 0xf3, 0x2e}};
     {
         Gdiplus::Bitmap bitmap(960, 640, PixelFormat32bppARGB);
@@ -86,87 +111,219 @@ static bool previewScenario(HWND window, DlgData& state) {
         if (bitmap.Save(path.c_str(), &png, nullptr) != Gdiplus::Ok) return false;
     }
     selectPreview(window, state, -1);
-    state.result = {};
-    const auto bytes = std::filesystem::file_size(path);
-    state.result.groups = {{"sample", {path.wstring(), (path.parent_path() / L"副本.png").wstring()}, bytes},
-                           {"text", {L"说明.txt", L"说明-副本.txt"}, 1024}};
-    state.result.totalFiles = 4;
-    state.result.totalDup = 2;
-    state.result.wastedBytes = bytes + 1024;
-    populateListView(GetDlgItem(window, IDC_LIST), state);
-    setSummary(window, 4, 2, bytes + 1024);
-    SetDlgItemTextW(window, IDC_STATUS, L"扫描完成 · 4 个文件 · 2 组重复 · 选择文件查看预览");
+    ScanResult scan;
+    const auto bytes = fs::file_size(path);
+    scan.groups = {{"sample", {path.wstring(), (root / L"备份\\山间日落 - 副本.png").wstring(),
+                                (root / L"旅行相册\\假期.png").wstring()}, bytes},
+                   {"text", {(root / L"项目文档\\设计说明.pdf").wstring(), (root / L"下载\\设计说明 (1).pdf").wstring()}, 1712928},
+                   {"clip", {(root / L"视频\\剪辑素材.mp4").wstring(), (root / L"备份\\春游.mp4").wstring()}, 82765632},
+                   {"zip", {(root / L"系统备份\\归档.zip").wstring(), (root / L"文档\\历史归档.zip").wstring()}, 104857600}};
+    scan.totalFiles = 83;
+    scan.totalDup = 5;
+    scan.wastedBytes = 2 * bytes + 1712928 + 82765632 + 104857600;
+    state.results.reset(std::move(scan));
+    refreshRows(window, state, true);
+    updateScanControls(window, &state);
+    setSummary(window, state.results.scan());
+    SetDlgItemTextW(window, IDC_STATUS, L"扫描完成  ·  0.26 秒  ·  包含子文件夹");
     HWND list = GetDlgItem(window, IDC_LIST);
-    ListView_SetItemState(list, 0, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
-    bool ok = waitForPreview(state) && state.preview.width == 960 && state.preview.height == 640;
+    bool ok = expect(waitForPreview(state) && state.preview.width == 960 && state.preview.height == 640 &&
+                     !state.preview.modified.empty() && state.previewId == 0, "自动选择第一份并显示图片和修改时间");
     ok &= IsWindowEnabled(GetDlgItem(window, IDC_REVEAL_BTN)) != FALSE;
     ok &= snapshot(window, L"ui-preview.png");
-    SetWindowPos(window, nullptr, 0, 0, scaled(window, 860), scaled(window, 680), SWP_NOMOVE | SWP_NOZORDER);
+    clickHeader(list, 4);
+    ok &= expect(state.results.order() == GroupOrder::Size && state.results.idAt(0) == 7 &&
+                 state.previewId == 7 && state.results.selection().count == 5, "点击大小表头将最大文件组排在前面");
+    clickHeader(list, 4);
+    ok &= expect(state.results.reversed() && state.results.idAt(0) == 0 &&
+                 state.previewId == 0 && waitForPreview(state), "再次点击表头反向排序并更新预览");
+    clickHeader(list, 3);
+    ok &= expect(state.results.order() == GroupOrder::Path && !state.results.reversed(),
+                 "点击文件夹表头恢复路径顺序");
+    const auto resize = [&](int width, int height) {
+        SetWindowPos(window, nullptr, 0, 0, scaled(window, width), scaled(window, height), SWP_NOMOVE | SWP_NOZORDER);
+    };
+    resize(780, 490);
+    ok &= snapshot(window, L"ui-small.png");
+    resize(840, 620);
     ok &= snapshot(window, L"ui-preview-minimum.png");
-    SetDlgItemTextW(window, IDC_SEARCH_EDIT, L"sample");
-    ok &= ListView_GetItemCount(list) == 2;
-    ok &= waitForPreview(state);
+    SetDlgItemTextW(window, IDC_SEARCH_EDIT, L"假期");
+    ctrlKey(list, 'F');
+    ok &= expect(SendDlgItemMessageW(window, IDC_SEARCH_EDIT, EM_GETSEL, 0, 0) == MAKELONG(0, 2),
+                 "Ctrl+F 选中当前搜索词");
+    ok &= expect(ListView_GetItemCount(list) == 3 && state.results.selection().count == 2 &&
+                 state.previewId == 0, "搜索保留同组图片和预览");
     ok &= snapshot(window, L"ui-search-minimum.png");
-    SetDlgItemTextW(window, IDC_SEARCH_EDIT, L"unmatched-file");
+    SetDlgItemTextW(window, IDC_SEARCH_EDIT, L"不存在");
     ok &= ListView_GetItemCount(list) == 0 && !shown(window, IDC_REVEAL_BTN);
     ok &= shown(window, IDC_SEARCH_EDIT) && IsWindowEnabled(GetDlgItem(window, IDC_SEARCH_CLEAR));
+    ok &= !IsWindowEnabled(GetDlgItem(window, IDC_DELETE_BTN));
     ok &= snapshot(window, L"ui-no-match.png");
-    SendMessageW(window, WM_COMMAND, IDC_SEARCH_CLEAR, 0);
-    ListView_SetItemState(list, 1, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
-    ok &= waitForPreview(state) && state.preview.pixels.empty() && !state.preview.message.empty();
-    ListView_SetItemState(list, 3, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
-    ok &= waitForPreview(state) && state.preview.message.find(L"不支持") != std::wstring::npos;
-    state.items[3].removed = true;
-    selectPreview(window, state, 3);
-    ok &= state.preview.pixels.empty() && !IsWindowEnabled(GetDlgItem(window, IDC_REVEAL_BTN)) &&
-          state.preview.message.find(L"回收站") != std::wstring::npos;
+    SendMessageW(window, WM_COMMAND, IDCANCEL, 0);
+    ok &= expect(state.results.query().empty() && state.results.rows() == 9 && !state.closeAfterWork,
+                 "按 Esc 恢复全部分组且不会关闭窗口");
+    SendDlgItemMessageW(window, IDC_SEARCH_EDIT, WM_KEYDOWN, VK_RETURN, 1);
+    SendMessageW(window, WM_COMMAND, IDC_NEXT_BTN, 0);
+    ok &= expect(waitForPreview(state) && state.previewId == 1 && state.preview.pixels.empty() &&
+                 !state.preview.message.empty(), "组内下一份指向正确的文件并处理缺失图片");
+    ctrlKey(list, 'K');
+    ok &= expect(state.results.kept(1) && state.results.item(0).checked &&
+                 !IsWindowEnabled(GetDlgItem(window, IDC_KEEP_BTN)), "一键切换本组保留文件");
+    SendMessageW(window, WM_COMMAND, IDC_PREVIOUS_BTN, 0);
+    ok &= expect(state.previewId == 0 && !IsWindowEnabled(GetDlgItem(window, IDC_PREVIOUS_BTN)),
+                 "组内第一份不能再向前翻页");
+    SendMessageW(list, WM_KEYDOWN, VK_SPACE, 1);
+    ok &= expect(!state.results.item(0).checked && state.results.selection().count == 4, "空格取消勾选当前副本");
+    RECT cell{};
+    ListView_GetSubItemRect(list, 0, 1, LVIR_BOUNDS, &cell);
+    const auto pt = MAKELPARAM(cell.left + scaled(list, 24), (cell.top + cell.bottom) / 2);
+    PostMessageW(list, WM_LBUTTONDOWN, MK_LBUTTON, pt);
+    PostMessageW(list, WM_LBUTTONUP, 0, pt);
+    pumpMessages();
+    ok &= expect(state.results.item(0).checked, "点击处理方式切换副本勾选状态");
+    SendMessageW(window, WM_COMMAND, IDC_CHECK_ALL, 0);
+    ok &= expect(state.results.selection().count == 0 && !IsWindowEnabled(GetDlgItem(window, IDC_DELETE_BTN)),
+                 "取消全选后禁止清理");
+    ctrlKey(list, 'A');
+    ok &= expect(state.results.selection().count == 5 && state.results.kept(1), "Ctrl+A 恢复勾选并继续保护指定保留文件");
+    focusRow(list, 4);
+    ok &= expect(waitForPreview(state) && state.preview.message.find(L"不支持") != std::wstring::npos,
+                 "非图片文件显示类型占位内容");
+    SendMessageW(window, WM_COMMAND, IDC_TOGGLE_FILE, 0);
+    resize(1160, 830);
+    ok &= snapshot(window, L"ui-document.png");
+    state.results.toggle(4);
+    state.results.record(4, true, L"");
+    selectPreview(window, state, 4);
+    ok &= expect(state.preview.pixels.empty() && !IsWindowEnabled(GetDlgItem(window, IDC_REVEAL_BTN)) &&
+                 !IsWindowEnabled(GetDlgItem(window, IDC_COPY_BTN)) && state.preview.message.find(L"回收站") != std::wstring::npos,
+                 "回收后无法定位或复制已失效的路径");
     selectPreview(window, state, -1);
     ok &= DeleteFileW(path.c_str()) != FALSE;
     return ok;
 }
 
+static bool waitForScan(DlgData& state) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (state.scanning && std::chrono::steady_clock::now() < deadline) {
+        pumpMessages();
+        Sleep(1);
+    }
+    return !state.scanning;
+}
+
+static void dropFolder(HWND window, const fs::path& path) {
+    const auto& name = path.native();
+    const size_t bytes = sizeof(DROPFILES) + (name.size() + 2) * sizeof(wchar_t);
+    HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes);
+    auto* data = static_cast<DROPFILES*>(GlobalLock(memory));
+    data->pFiles = sizeof(DROPFILES);
+    data->fWide = TRUE;
+    memcpy(data + 1, name.c_str(), name.size() * sizeof(wchar_t));
+    GlobalUnlock(memory);
+    SendMessageW(window, WM_DROPFILES, reinterpret_cast<WPARAM>(memory), 0);
+}
+
+static bool explorerDrop(HWND window, DlgData& state) {
+    Microsoft::WRL::ComPtr<IShellItem> folder;
+    Microsoft::WRL::ComPtr<IDataObject> data;
+    if (!state.dropTarget || FAILED(SHCreateItemFromParsingName(root.c_str(), nullptr, IID_PPV_ARGS(&folder))) ||
+        FAILED(folder->BindToHandler(nullptr, BHID_DataObject, IID_PPV_ARGS(&data)))) return false;
+    auto* target = state.dropTarget;
+    DWORD effect = DROPEFFECT_MOVE;
+    target->DragEnter(data.Get(), MK_LBUTTON, {}, &effect);
+    bool ok = expect(effect == DROPEFFECT_NONE && !state.dragging, "拖放绝不接受移动源目录的操作");
+    effect = DROPEFFECT_COPY | DROPEFFECT_MOVE;
+    target->DragOver(MK_LBUTTON, {}, &effect);
+    ok &= expect(effect == DROPEFFECT_COPY && state.dragging, "资源管理器拖入时高亮接收区");
+    ok &= snapshot(window, L"ui-drag.png");
+    target->DragLeave();
+    ok &= expect(!state.dragging && !state.scanning, "离开接收区恢复初始状态");
+    effect = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
+    target->DragEnter(data.Get(), MK_LBUTTON, {}, &effect);
+    target->Drop(data.Get(), 0, {}, &effect);
+    ok &= expect(effect == DROPEFFECT_LINK && !state.dragging && state.scanning &&
+                 state.folder == root.wstring(), "接收真实的文件夹数据对象并按原路径扫描");
+    return ok;
+}
+
 int main() {
-    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const bool classic = GetEnvironmentVariableW(L"DUPREMOVER_TEST_96", nullptr, 0) != 0;
+    SetProcessDpiAwarenessContext(classic ? DPI_AWARENESS_CONTEXT_UNAWARE :
+                                            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    OleInitialize(nullptr);
     Gdiplus::GdiplusStartupInput startup;
     ULONG_PTR token = 0;
     if (Gdiplus::GdiplusStartup(&token, &startup, nullptr) != Gdiplus::Ok) return 1;
     INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_STANDARD_CLASSES | ICC_PROGRESS_CLASS | ICC_LISTVIEW_CLASSES};
     InitCommonControlsEx(&controls);
-    HWND window = CreateDialogParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_MAIN_DLG),
-                                    nullptr, DlgProc, 0);
-    if (!window) return 2;
-    bool ok = snapshot(window, L"ui-ready.png");
-    ok &= shown(window, IDC_BROWSE_BTN) && !shown(window, IDC_SCAN_BTN);
-    ok &= shown(window, IDC_INSTALL_BTN) != shown(window, IDC_UNINSTALL_BTN);
-    ok &= !shown(window, IDC_SEARCH_EDIT) && !shown(window, IDC_REVEAL_BTN);
-    auto* state = reinterpret_cast<DlgData*>(GetWindowLongPtrW(window, GWLP_USERDATA));
-    const auto root = std::filesystem::current_path() / L"benchmark-data";
-    startScan(window, *state, root.wstring());
-    ok &= snapshot(window, L"ui-scanning.png");
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    while (state->scanning && std::chrono::steady_clock::now() < deadline) {
-        pumpMessages();
-        Sleep(1);
+    HWND window = CreateDialogParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_MAIN_DLG), nullptr, DlgProc, 0);
+    if (!window) {
+        std::printf("创建测试窗口失败，系统错误码 %lu\n", GetLastError());
+        return 2;
     }
-    ok &= !state->scanning && state->result.totalFiles == 80 && state->result.totalDup == 7;
+    const auto resize = [&](int width, int height) {
+        SetWindowPos(window, nullptr, 0, 0, scaled(window, width), scaled(window, height), SWP_NOMOVE | SWP_NOZORDER);
+    };
+    auto* state = reinterpret_cast<DlgData*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+    bool ok = snapshot(window, L"ui-ready.png");
+    std::printf("窗口 DPI %u\n", GetDpiForWindow(window));
+    ok &= !classic || GetDpiForWindow(window) == 96;
+    ok &= expect(shown(window, IDC_BROWSE_BTN) && !shown(window, IDC_SCAN_BTN) && shown(window, IDC_TYPE_BTN) &&
+                 shown(window, IDC_INSTALL_BTN) != shown(window, IDC_UNINSTALL_BTN) &&
+                 !shown(window, IDC_SEARCH_EDIT) && !shown(window, IDC_LIST) && !shown(window, IDC_DELETE_BTN),
+                 "初始界面只显示扫描入口、选项和全局设置");
+    resize(780, 490);
+    ok &= snapshot(window, L"ui-ready-small.png");
+    resize(840, 620);
+    ok &= snapshot(window, L"ui-ready-minimum.png");
+    resize(1160, 830);
+    root = fs::current_path() / (L"界面测试-" + std::to_wstring(GetCurrentProcessId()));
+    if (!fs::create_directory(root)) return 2;
+    // 只创建属于本次测试的少量文件，无需准备性能基准数据。
+    std::vector<fs::path> files;
+    for (int i = 0; i < 80; ++i) {
+        const auto file = root / (std::to_wstring(i) + L".bin");
+        std::ofstream(file, std::ios::binary) << std::string(i < 72 ? i + 1 : 10240, 'A');
+        files.push_back(file);
+    }
+    ok &= explorerDrop(window, *state);
+    if (!state->scanning) dropFolder(window, root);
+    dropFolder(window, root.parent_path());
+    ok &= expect(state->folder == root.wstring(), "扫描中忽略另一次拖放");
+    ok &= expect(state->scanning && !shown(window, IDC_TYPE_BTN) && shown(window, IDC_PROGRESS),
+                 "拖入文件夹立即启动扫描");
+    ok &= snapshot(window, L"ui-scanning.png");
+    ok &= expect(waitForScan(*state) && state->results.scan().totalFiles == 80 &&
+                 state->results.scan().totalDup == 7, "扫描完成并生成正确分组");
     ok &= shown(window, IDC_SEARCH_EDIT) && shown(window, IDC_SCAN_BTN);
     ok &= SendDlgItemMessageW(window, IDC_PROGRESS, PBM_GETPOS, 0, 0) == 1000;
+    ok &= waitForPreview(*state);
     ok &= snapshot(window, L"ui-completed.png");
     ok &= previewScenario(window, *state);
-    SetWindowPos(window, nullptr, 0, 0, scaled(window, 860), scaled(window, 680), SWP_NOMOVE | SWP_NOZORDER);
+    resize(860, 680);
     ok &= snapshot(window, L"ui-minimum.png");
-    // 覆盖紧凑布局切换的前后两种高度。
     for (int height : {750, 770}) {
-        SetWindowPos(window, nullptr, 0, 0, scaled(window, 960), scaled(window, height),
-                     SWP_NOMOVE | SWP_NOZORDER);
+        resize(960, height);
         ok &= snapshot(window, height == 750 ? L"ui-compact.png" : L"ui-regular.png");
     }
-    state->cancelled.store(true);
-    if (state->worker.joinable()) state->worker.join();
+    state->options.kind = FileKind::Picture;
+    SendMessageW(GetDlgItem(window, IDC_BROWSE_BTN), WM_KEYDOWN, VK_F5, 1);
+    ok &= expect(waitForScan(*state) && state->results.scan().totalFiles == 0 && !state->hasGroups() &&
+                 !shown(window, IDC_LIST) && !shown(window, IDC_DELETE_BTN), "F5 重新扫描应用类型过滤，并清除旧的可清理状态");
+    ok &= snapshot(window, L"ui-empty.png");
+    dropFolder(window, root);
+    SendMessageW(window, WM_COMMAND, IDCANCEL, 0);
+    ok &= expect(waitForScan(*state) && state->cancelled && !state->closeAfterWork, "扫描期间按 Esc 仅取消扫描");
+    ok &= snapshot(window, L"ui-cancelled.png");
+    startScan(window, *state, (root / L"已移动").wstring());
+    ok &= expect(waitForScan(*state) && !state->scanError.empty(), "无效目录显示错误并允许重试");
+    ok &= snapshot(window, L"ui-error.png");
     DestroyWindow(window);
+    for (const auto& file : files) ok &= fs::remove(file);
+    ok &= fs::remove(root);
     Gdiplus::GdiplusShutdown(token);
-    CoUninitialize();
-    std::printf("UI layout and scan summary: %s\n", ok ? "PASS" : "FAIL");
+    OleUninitialize();
+    std::printf("界面布局与交互检查 %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

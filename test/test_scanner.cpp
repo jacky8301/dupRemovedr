@@ -155,7 +155,7 @@ bool testSizeAndSampleFiltering() {
     bool ok = expect(result.totalFiles == 6, "all nonempty files remain in the total");
     ok &= expect(result.groups.size() == 1 && result.totalDup == 1,
                  "matching samples alone cannot produce a duplicate");
-    ok &= expect(result.sampledFiles == 5 && result.hashedFiles == 3,
+    ok &= expect(result.sampledFiles == 5 && result.hashedFiles == 3 && result.unreadable == 0,
                  "unique sizes and unique samples skip full file hashing");
     ok &= expect(progressOk && previous == 6, "filtered files have monotonic complete progress");
     if (!result.groups.empty()) {
@@ -204,7 +204,7 @@ bool testReadFailuresAndCancellation() {
     ok &= expect(locked != INVALID_HANDLE_VALUE, "unreadable-file fixture can be locked");
     auto result = DuplicateScanner().scan(temp.path.wstring());
     if (locked != INVALID_HANDLE_VALUE) CloseHandle(locked);
-    ok &= expect(result.totalFiles == 2 && result.groups.empty(),
+    ok &= expect(result.totalFiles == 2 && result.groups.empty() && result.unreadable == 1,
                  "unreadable files do not create false duplicate groups");
 
     const auto large = temp.path / L"large.bin";
@@ -328,6 +328,48 @@ bool testSmallBatchStaysSerial() {
                   "small batches avoid parallel thread overhead");
 }
 
+bool testScanOptions() {
+    TempDir temp;
+    writeFile(temp.path / L"原图.JPG", "1234");
+    writeFile(temp.path / L"副本.png", "1234");
+    writeFile(temp.path / L"导出" / L"照片.JpEg", "1234");
+    writeFile(temp.path / L"说明.txt", "1234");
+    writeFile(temp.path / L"小图.bmp", "abc");
+    writeFile(temp.path / L"空文件.jpg", "");
+    writeFile(temp.path / L"没有扩展名", "abc");
+    writeFile(temp.path / L".dupRemover-staging-sample" / L"待恢复.png", "1234");
+    ScanOptions options;
+    options.kind = FileKind::Picture;
+    options.minimumBytes = 4;
+    options.recursive = false;
+    int calls = 0;
+    auto result = DuplicateScanner().scan(temp.path.wstring(), [&](int, int, const auto&) { ++calls; },
+                                           {}, 0, options);
+    bool ok = expect(calls == 2 && result.totalFiles == 2 && result.totalDup == 1 && result.wastedBytes == 4,
+                     "扫描选项在比对前生效，包含大小下限，进度和可释放容量只计算候选文件");
+    options.recursive = true;
+    int discovered = 0;
+    bool sawChild = false;
+    result = DuplicateScanner().scan(temp.path.wstring(), {}, {}, 0, options,
+        [&](int count, const std::wstring& folder) {
+            if (folder == (temp.path / L"导出").wstring()) sawChild = true;
+            discovered = count;
+        });
+    ok &= expect(result.totalFiles == 3 && result.totalDup == 2 && result.groups.size() == 1 &&
+                 sawChild && discovered == 2, "递归扫描报告已发现的候选数，忽略扩展名大小写并排除暂存目录");
+    options.kind = FileKind::Any;
+    result = DuplicateScanner().scan(temp.path.wstring(), {}, {}, 0, options);
+    ok &= expect(result.totalFiles == 4 && result.totalDup == 3, "不限类型时允许跨扩展名比对");
+    options.minimumBytes = 5;
+    result = DuplicateScanner().scan(temp.path.wstring(), {}, {}, 0, options);
+    ok &= expect(result.totalFiles == 0 && result.groups.empty(), "没有符合大小条件的文件时成功返回空结果");
+    ok &= expect(classifyFile(L"C:\\a.zip\\无扩展名") == FileKind::Other &&
+                 classifyFile(L"测试.Mp4") == FileKind::Video && classifyFile(L"文件.7Z") == FileKind::Archive &&
+                 classifyFile(L"音乐.flac") == FileKind::Audio && classifyFile(L"演示.PPTX") == FileKind::Document,
+                 "类型只根据最后一个文件名的扩展名判断");
+    return ok;
+}
+
 bool testDirectoryErrorsAndAbsolutePaths() {
     TempDir temp;
     bool ok = expect(DuplicateScanner().scan(temp.path.wstring()).totalFiles == 0,
@@ -363,6 +405,7 @@ int main() {
     ok &= testReadFailuresAndCancellation();
     ok &= testParallelHashingAndCallbacks();
     ok &= testSmallBatchStaysSerial();
+    ok &= testScanOptions();
     ok &= testDirectoryErrorsAndAbsolutePaths();
 
     std::printf("=== scanner tests %s ===\n", ok ? "passed" : "failed");

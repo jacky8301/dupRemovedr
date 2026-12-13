@@ -1,10 +1,8 @@
 #pragma once
 
-// Dialog
 #define IDD_MAIN_DLG        100
 #define IDI_APP_ICON        110
 
-// Controls
 #define IDC_FOLDER_PATH     101
 #define IDC_STATUS          102
 #define IDC_PROGRESS        103
@@ -17,7 +15,7 @@
 #define IDC_SCAN_BTN        111
 #define IDC_MENU_STATUS     112
 #define IDC_TITLE           113
-#define IDC_SUBTITLE        114
+#define IDC_HELP_BTN        114
 #define IDC_FILES_LABEL     115
 #define IDC_FILES_VALUE     116
 #define IDC_DUP_LABEL       117
@@ -36,3 +34,18 @@
 #define IDC_SEARCH_EDIT     130
 #define IDC_SEARCH_CLEAR    131
 #define IDC_CLEANUP_HINT    132
+#define IDC_SCOPE_BTN       133
+#define IDC_TYPE_BTN        134
+#define IDC_MINIMUM_BTN     135
+#define IDC_OPTIONS_BTN     136
+#define IDC_SORT_BTN        137
+#define IDC_CHECK_ALL       138
+#define IDC_KEEP_BTN        139
+#define IDC_COPY_BTN        140
+#define IDC_PREVIOUS_BTN    141
+#define IDC_NEXT_BTN        142
+#define IDC_POSITION        143
+#define IDC_GROUPS_LABEL    144
+#define IDC_GROUPS_VALUE    145
+#define IDC_TOGGLE_FILE     146
+#define IDC_SEARCH_FOCUS    147

@@ -15,7 +15,7 @@ if not exist "build" mkdir build
 if not exist "bin" mkdir bin
 if not exist "build\tests" mkdir build\tests
 
-set CFLAGS=/c /O2 /EHsc /utf-8 /MD /std:c++17 /DUNICODE /D_UNICODE
+set CFLAGS=/c /O2 /EHsc /utf-8 /MT /std:c++17 /DUNICODE /D_UNICODE
 
 echo [1/6] Compiling md5.cpp...
 cl %CFLAGS% src\md5.cpp /Fo:build\md5.obj >nul 2>&1
@@ -57,7 +57,7 @@ if errorlevel 1 (
 )
 
 rem 编译独立的界面和清理模块，与 CMake 构建保持一致。
-set APP_MODULES=dialog dialog_view dialog_preview dialog_results dialog_scan dialog_cleanup dialog_commands context_menu cleanup
+set APP_MODULES=result_list dialog_art dialog_buttons dialog_input dialog dialog_view dialog_preview dialog_results dialog_scan dialog_cleanup dialog_commands context_menu cleanup
 for %%m in (%APP_MODULES%) do (
     cl %CFLAGS% src\%%m.cpp /Fo:build\%%m.obj
     if errorlevel 1 (
@@ -65,21 +65,21 @@ for %%m in (%APP_MODULES%) do (
         pause & exit /b 1
     )
 )
-set APP_OBJECTS=build\dialog.obj build\dialog_view.obj build\dialog_preview.obj build\dialog_results.obj build\dialog_scan.obj build\dialog_cleanup.obj build\dialog_commands.obj build\context_menu.obj build\cleanup.obj
+set APP_OBJECTS=build\result_list.obj build\dialog_art.obj build\dialog_buttons.obj build\dialog_input.obj build\dialog.obj build\dialog_view.obj build\dialog_preview.obj build\dialog_results.obj build\dialog_scan.obj build\dialog_cleanup.obj build\dialog_commands.obj build\context_menu.obj build\cleanup.obj
 
 echo [6/6] Linking dupRemover.exe...
 cl build\main.obj %APP_OBJECTS% build\md5.obj build\scanner.obj build\image_preview.obj build\resource.res ^
-    /Fe:bin\dupRemover.exe /link /SUBSYSTEM:WINDOWS ^
-    advapi32.lib comctl32.lib shell32.lib ole32.lib user32.lib gdi32.lib uxtheme.lib windowscodecs.lib >nul 2>&1
+    /Fe:bin\dupRemover.exe /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED ^
+    advapi32.lib comctl32.lib shell32.lib ole32.lib user32.lib gdi32.lib gdiplus.lib uuid.lib uxtheme.lib windowscodecs.lib >nul 2>&1
 if errorlevel 1 (
     echo ERROR: Link failed
-    cl build\main.obj %APP_OBJECTS% build\md5.obj build\scanner.obj build\image_preview.obj build\resource.res /Fe:bin\dupRemover.exe /link /SUBSYSTEM:WINDOWS advapi32.lib comctl32.lib shell32.lib ole32.lib user32.lib gdi32.lib uxtheme.lib windowscodecs.lib
+    cl build\main.obj %APP_OBJECTS% build\md5.obj build\scanner.obj build\image_preview.obj build\resource.res /Fe:bin\dupRemover.exe /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED advapi32.lib comctl32.lib shell32.lib ole32.lib user32.lib gdi32.lib gdiplus.lib uuid.lib uxtheme.lib windowscodecs.lib
     pause & exit /b 1
 )
 
 echo.
 echo [OK] Build complete: bin\dupRemover.exe
-echo Use the Register button in the app to add the Explorer context menu.
+echo Use the Explorer context menu switch in the app.
 
 echo.
 echo === Building console tests ===

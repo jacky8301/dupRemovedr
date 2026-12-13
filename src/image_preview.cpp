@@ -9,6 +9,19 @@
 
 using Microsoft::WRL::ComPtr;
 
+// 和图片解码一起放在后台读取，避免选择网络目录中的文件时阻塞窗口。
+static std::wstring modifiedTime(const std::wstring& path) {
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    SYSTEMTIME utc{}, local{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data) ||
+        !FileTimeToSystemTime(&data.ftLastWriteTime, &utc) ||
+        !SystemTimeToTzSpecificLocalTime(nullptr, &utc, &local)) return {};
+    wchar_t text[40]{};
+    swprintf_s(text, L"修改于 %04u-%02u-%02u  %02u:%02u",
+        local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute);
+    return text;
+}
+
 static PreviewImage decodePreview(const std::wstring& path) {
     PreviewImage result;
     auto extension = std::filesystem::path(path).extension().wstring();
@@ -17,6 +30,7 @@ static PreviewImage decodePreview(const std::wstring& path) {
     const wchar_t* formats[] = {L".jpg", L".jpeg", L".jfif", L".png", L".bmp", L".dib",
         L".gif", L".tif", L".tiff", L".ico", L".webp", L".heic", L".heif", L".avif"};
     if (std::find(std::begin(formats), std::end(formats), extension) == std::end(formats)) {
+        result.unsupported = true;
         result.message = L"此文件不支持图片预览\n可点击“定位文件”查看";
         return result;
     }
@@ -110,6 +124,7 @@ void ImagePreview::run() {
         try {
             if (SUCCEEDED(comHr)) *result = decodePreview(path);
             else result->message = L"图片预览暂不可用";
+            result->modified = modifiedTime(path);
         } catch (...) {
             result->message = L"图片加载失败";
         }

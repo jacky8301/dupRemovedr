@@ -19,7 +19,29 @@ static double elapsedMilliseconds(ScanClock::time_point start) {
     return std::chrono::duration<double, std::milli>(ScanClock::now() - start).count();
 }
 
-// ---- Helpers ------------------------------------------------------------
+FileKind classifyFile(std::wstring_view path) {
+    const auto dot = path.find_last_of(L".\\/");
+    if (dot == std::wstring_view::npos || path[dot] != L'.') return FileKind::Other;
+    std::wstring extension(path.substr(dot));
+    for (auto& c : extension)
+        if (c >= L'A' && c <= L'Z') c = static_cast<wchar_t>(c - L'A' + L'a');
+    const auto matches = [&](std::initializer_list<std::wstring_view> extensions) {
+        return std::find(extensions.begin(), extensions.end(), extension) != extensions.end();
+    };
+    if (matches({L".jpg", L".jpeg", L".jfif", L".png", L".bmp", L".dib", L".gif", L".tif",
+                 L".tiff", L".ico", L".webp", L".heic", L".heif", L".avif", L".svg", L".raw"}))
+        return FileKind::Picture;
+    if (matches({L".mp4", L".mov", L".wmv", L".avi", L".mkv", L".webm", L".flv", L".m4v",
+                 L".mpeg", L".mpg", L".ts", L".3gp", L".m2ts"})) return FileKind::Video;
+    if (matches({L".mp3", L".wav", L".m4a", L".aac", L".flac", L".ogg", L".opus", L".wma",
+                 L".aiff", L".ape"})) return FileKind::Audio;
+    if (matches({L".doc", L".docx", L".pdf", L".xls", L".xlsx", L".ppt", L".pptx", L".txt",
+                 L".md", L".csv", L".rtf", L".odt", L".ods", L".odp", L".wps", L".epub"}))
+        return FileKind::Document;
+    if (matches({L".zip", L".rar", L".7z", L".tar", L".gz", L".bz2", L".xz", L".tgz"}))
+        return FileKind::Archive;
+    return FileKind::Other;
+}
 
 static std::wstring buildFindPattern(const std::wstring& folder) {
     if (folder.empty()) return L"*";
@@ -181,7 +203,8 @@ static void hashCandidates(const HashFiles& files, const std::vector<size_t>& ca
 
 std::vector<std::pair<std::wstring, uint64_t>>
 DuplicateScanner::enumerateFiles(const std::wstring& folder,
-                                  CancelFn isCancelled) {
+                                  CancelFn isCancelled, const ScanOptions& options,
+                                  const DiscoveryFn& onDiscovery) {
     std::vector<std::pair<std::wstring, uint64_t>> result;
     std::vector<std::wstring> dirs;
     dirs.push_back(folder);
@@ -191,6 +214,7 @@ DuplicateScanner::enumerateFiles(const std::wstring& folder,
 
         std::wstring currentDir = dirs.back();
         dirs.pop_back();
+        if (onDiscovery) onDiscovery(static_cast<int>(result.size()), currentDir);
 
         const DWORD attributes = GetFileAttributesW(currentDir.c_str());
         if (attributes == INVALID_FILE_ATTRIBUTES) throw ScanError(currentDir, GetLastError());
@@ -229,14 +253,17 @@ DuplicateScanner::enumerateFiles(const std::wstring& folder,
                 // 失败或中断后留下的暂存副本需要人工恢复，不能再次当作重复文件清理。
                 if (std::wstring(fd.cFileName).find(L".dupRemover-staging-") == 0) continue;
                 // 不递归目录联接和符号链接，避免循环及重复遍历。
-                if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+                if (options.recursive && !(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
                     dirs.push_back(fullPath);
             } else {
                 ULARGE_INTEGER size;
                 size.LowPart  = fd.nFileSizeLow;
                 size.HighPart = fd.nFileSizeHigh;
-                if (size.QuadPart == 0) continue; // skip empty files
+                if (size.QuadPart == 0 || size.QuadPart < options.minimumBytes) continue;
+                if (options.kind != FileKind::Any && classifyFile(fd.cFileName) != options.kind) continue;
                 result.emplace_back(fullPath, size.QuadPart);
+                if (onDiscovery && result.size() % 256 == 0)
+                    onDiscovery(static_cast<int>(result.size()), currentDir);
             }
         } while (FindNextFileW(hFind, &fd));
         const DWORD error = GetLastError();
@@ -281,14 +308,17 @@ DuplicateScanner::groupByHash(
             stats.sampleMilliseconds += elapsedMilliseconds(sampleStart);
             if (size <= MD5::sampleBytes) ++stats.hashedFiles;
             else ++stats.sampledFiles;
-            if (hash.empty()) report(files[index].first);
-            else samples[hash].push_back(index);
+            if (hash.empty()) {
+                ++stats.unreadable;
+                report(files[index].first);
+            } else samples[hash].push_back(index);
         }
         for (const auto& [sample, candidates] : samples) {
             if (shouldCancel(isCancelled)) return {};
             std::unordered_map<std::string, std::vector<std::wstring>> hashes;
             auto consume = [&](size_t index, const std::string& hash) {
                 if (!hash.empty()) hashes[hash].push_back(files[index].first);
+                else ++stats.unreadable;
                 report(files[index].first);
             };
             // 小文件已完整读取；只有采样相同的大文件才进入完整校验。
@@ -299,7 +329,8 @@ DuplicateScanner::groupByHash(
             } else {
                 for (size_t index : candidates) {
                     if (shouldCancel(isCancelled)) return {};
-                    consume(index, size <= MD5::sampleBytes ? sample : std::string{});
+                    if (size <= MD5::sampleBytes) consume(index, sample);
+                    else report(files[index].first);
                 }
             }
             for (auto& [hash, paths] : hashes) {
@@ -320,7 +351,8 @@ DuplicateScanner::groupByHash(
 
 ScanResult DuplicateScanner::scan(const std::wstring& folder,
                                    ProgressFn onProgress,
-                                   CancelFn isCancelled, unsigned maxHashWorkers) {
+                                   CancelFn isCancelled, unsigned maxHashWorkers,
+                                   const ScanOptions& options, DiscoveryFn onDiscovery) {
     ScanResult result;
     if (shouldCancel(isCancelled)) return result;
     if (folder.empty()) throw ScanError(folder, ERROR_INVALID_NAME);
@@ -328,7 +360,7 @@ ScanResult DuplicateScanner::scan(const std::wstring& folder,
     const auto absoluteFolder = std::filesystem::absolute(folder, error).lexically_normal().wstring();
     if (error) throw ScanError(folder, static_cast<uint32_t>(error.value()));
     const auto enumerateStart = ScanClock::now();
-    auto files = enumerateFiles(absoluteFolder, isCancelled);
+    auto files = enumerateFiles(absoluteFolder, isCancelled, options, onDiscovery);
     result.enumerateMilliseconds = elapsedMilliseconds(enumerateStart);
     result.totalFiles = static_cast<int>(files.size());
     if (shouldCancel(isCancelled)) return result;

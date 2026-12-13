@@ -3,8 +3,7 @@
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    HRESULT comHr = CoInitializeEx(nullptr,
-        COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    HRESULT comHr = OleInitialize(nullptr);
 
     INITCOMMONCONTROLSEX icc = {
         sizeof(icc),
@@ -16,6 +15,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
                     nullptr, DlgProc, 0);
 
     if (SUCCEEDED(comHr))
-        CoUninitialize();
+        OleUninitialize();
     return 0;
 }

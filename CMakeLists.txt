@@ -43,7 +43,13 @@ add_executable(${PROJECT_NAME} WIN32
 
 # 对话框模块独立编译，应用和测试复用同一份实现。
 add_library(dupRemoverApp STATIC
+    src/result_list.cpp
+    src/result_list.h
+    src/dialog_style.h
     src/dialog.cpp
+    src/dialog_art.cpp
+    src/dialog_buttons.cpp
+    src/dialog_input.cpp
     src/dialog_view.cpp
     src/dialog_preview.cpp
     src/dialog_results.cpp
@@ -64,6 +70,7 @@ target_link_libraries(dupRemoverApp PUBLIC
     ole32
     user32
     gdi32
+    gdiplus
     uxtheme
 )
 target_link_libraries(${PROJECT_NAME} PRIVATE dupRemoverApp)
@@ -97,6 +104,10 @@ if(BUILD_TESTING)
     target_link_libraries(test_scanner PRIVATE dupRemoverCore)
     add_test(NAME scanner COMMAND test_scanner)
 
+    add_executable(test_result_list test/test_result_list.cpp)
+    target_link_libraries(test_result_list PRIVATE dupRemoverApp)
+    add_test(NAME result_list COMMAND test_result_list)
+
     # 注入目录枚举故障，验证部分读取失败时不会发布成功结果。
     add_executable(test_scan_errors test/test_scan_errors.cpp)
     target_link_libraries(test_scan_errors PRIVATE dupRemoverCore)
@@ -120,20 +131,26 @@ if(BUILD_TESTING)
     add_executable(benchmark_scanner EXCLUDE_FROM_ALL test/benchmark_scanner.cpp)
     target_link_libraries(benchmark_scanner PRIVATE dupRemoverCore)
 
-    # 隐藏窗口视觉检查需要先准备性能基准数据集。
-    add_executable(test_ui EXCLUDE_FROM_ALL test/test_ui.cpp ${RESOURCES})
+    # 使用独立的小样本检查隐藏窗口布局和交互，并保留界面截图。
+    add_executable(test_ui test/test_ui.cpp ${RESOURCES})
     target_link_libraries(test_ui PRIVATE dupRemoverApp gdiplus)
+    add_test(NAME ui COMMAND test_ui)
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/ui-96")
+    add_test(NAME ui_96 COMMAND test_ui)
+    set_tests_properties(ui_96 PROPERTIES ENVIRONMENT "DUPREMOVER_TEST_96=1"
+        WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/ui-96")
 
     if(MSVC)
         target_compile_options(test_md5_vectors PRIVATE /W4 /utf-8)
         target_compile_options(test_scanner PRIVATE /W4 /utf-8)
+        target_compile_options(test_result_list PRIVATE /W4 /utf-8)
         target_compile_options(test_scan_errors PRIVATE /W4 /utf-8)
         target_compile_options(benchmark_scanner PRIVATE /W4 /utf-8)
         target_compile_options(test_ui PRIVATE /W4 /utf-8)
         target_compile_options(test_cleanup PRIVATE /W4 /utf-8)
         target_compile_options(test_cleanup_safety PRIVATE /W4 /utf-8)
         target_compile_options(test_preview PRIVATE /W4 /utf-8)
-        set_target_properties(test_md5_vectors test_scanner test_scan_errors benchmark_scanner test_ui test_cleanup test_cleanup_safety test_preview PROPERTIES
+        set_target_properties(test_md5_vectors test_scanner test_result_list test_scan_errors benchmark_scanner test_ui test_cleanup test_cleanup_safety test_preview PROPERTIES
             MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
         )
     endif()
