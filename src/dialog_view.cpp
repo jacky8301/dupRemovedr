@@ -6,89 +6,141 @@ int scaled(HWND window, int value) {
 }
 
 void updateFonts(HWND hDlg, DlgData& d) {
-    const auto makeFont = [hDlg](int size, int weight) {
+    const auto makeFont = [hDlg](int size, int weight, const wchar_t* face = L"Microsoft YaHei UI") {
         return CreateFontW(-scaled(hDlg, size), 0, 0, 0, weight, FALSE, FALSE, FALSE,
             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-            DEFAULT_PITCH, L"Microsoft YaHei UI");
+            DEFAULT_PITCH, face);
     };
-    HFONT oldBody = d.bodyFont, oldTitle = d.titleFont, oldNumber = d.numberFont;
+    HFONT previous[] = {d.bodyFont, d.titleFont, d.numberFont, d.headingFont, d.captionFont,
+                        d.iconFont, d.smallIconFont, d.largeIconFont};
     d.bodyFont = makeFont(14, FW_NORMAL);
-    d.titleFont = makeFont(24, FW_SEMIBOLD);
-    d.numberFont = makeFont(22, FW_SEMIBOLD);
-    for (HWND child = GetWindow(hDlg, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT))
-        SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(d.bodyFont), TRUE);
-    SendDlgItemMessageW(hDlg, IDC_TITLE, WM_SETFONT, reinterpret_cast<WPARAM>(d.titleFont), TRUE);
-    for (int id : {IDC_FILES_VALUE, IDC_DUP_VALUE, IDC_SPACE_VALUE})
-        SendDlgItemMessageW(hDlg, id, WM_SETFONT, reinterpret_cast<WPARAM>(d.numberFont), TRUE);
-    DeleteObject(oldBody);
-    DeleteObject(oldTitle);
-    DeleteObject(oldNumber);
-    HIMAGELIST spacing = ImageList_Create(1, scaled(hDlg, 30), ILC_COLOR32, 1, 1);
+    d.titleFont = makeFont(20, FW_BOLD);
+    d.numberFont = makeFont(23, FW_SEMIBOLD, L"Segoe UI");
+    d.headingFont = makeFont(16, FW_BOLD);
+    d.captionFont = makeFont(13, FW_NORMAL);
+    d.smallIconFont = makeFont(15, FW_NORMAL, L"Segoe MDL2 Assets");
+    d.iconFont = makeFont(21, FW_NORMAL, L"Segoe MDL2 Assets");
+    d.largeIconFont = makeFont(36, FW_NORMAL, L"Segoe MDL2 Assets");
+    for (HWND child = GetWindow(hDlg, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
+        const int id = GetDlgCtrlID(child);
+        HFONT font = d.bodyFont;
+        switch (id) {
+        case IDC_TITLE: font = d.titleFont; break;
+        case IDC_RESULTS_LABEL: case IDC_PREVIEW_TITLE: case IDC_FOLDER_PATH:
+        case IDC_PREVIEW_NAME: font = d.headingFont; break;
+        case IDC_FILES_VALUE: case IDC_DUP_VALUE: case IDC_SPACE_VALUE: font = d.numberFont; break;
+        case IDC_FILES_LABEL: case IDC_DUP_LABEL: case IDC_SPACE_LABEL: case IDC_HINT:
+        case IDC_PREVIEW_NOTE: case IDC_MENU_STATUS: case IDC_STATUS: case IDC_PREVIEW_PATH:
+        case IDC_PREVIEW_INFO: case IDC_CLEANUP_HINT: case IDC_SUBTITLE: font = d.captionFont; break;
+        }
+        SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+    }
+    for (auto font : previous) DeleteObject(font);
+    HIMAGELIST spacing = ImageList_Create(1, scaled(hDlg, 37), ILC_COLOR32, 1, 1);
     ListView_SetImageList(GetDlgItem(hDlg, IDC_LIST), spacing, LVSIL_SMALL);
     if (d.rowHeightImages) ImageList_Destroy(d.rowHeightImages);
     d.rowHeightImages = spacing;
 }
 
-static int previewWidth(int width) { return std::clamp(width / 3, 260, 360); }
+// 用同一组逻辑坐标布局控件和绘制背景，最后再换算到当前显示器的像素。
+struct Layout {
+    HWND window;
+    int dpi, w, h, margin, header, scan, divider, results, bottom, side, search;
+    bool compact;
+
+    explicit Layout(HWND dialog) : window(dialog), dpi(GetDpiForWindow(dialog)) {
+        RECT client{};
+        GetClientRect(window, &client);
+        w = MulDiv(client.right, 96, dpi);
+        h = MulDiv(client.bottom, 96, dpi);
+        compact = h < 720;
+        margin = w < 960 ? 16 : 24;
+        header = compact ? 56 : 66;
+        scan = header + (compact ? 12 : 18);
+        divider = scan + (compact ? 68 : 80);
+        results = divider + (compact ? 78 : 100);
+        bottom = h - (compact ? 76 : 86);
+        side = w - margin - std::clamp(w * 30 / 100, 266, 400);
+        search = side - 32 - std::clamp(w / 4, 206, 316);
+    }
+
+    int px(int v) const { return MulDiv(v, dpi, 96); }
+    RECT rect(int x, int y, int width, int height) const {
+        return {px(x), px(y), px(x + width), px(y + height)};
+    }
+    void place(int id, int x, int y, int width, int height) const {
+        const RECT r = rect(x, y, width, height);
+        MoveWindow(GetDlgItem(window, id), r.left, r.top, r.right - r.left, r.bottom - r.top, TRUE);
+    }
+    void show(int id, bool visible) const {
+        ShowWindow(GetDlgItem(window, id), visible ? SW_SHOWNA : SW_HIDE);
+    }
+    int metricX(int i) const { return margin + 22 + i * ((w - 2 * margin) / 3); }
+    int metricY() const { return divider + (compact ? 34 : 42); }
+};
+
+void layoutPreview(HWND hDlg, bool selected) {
+    const Layout l(hDlg);
+    const int x = l.side + 16, width = l.w - l.margin - l.side - 32;
+    const int top = l.results + 58, end = l.bottom - 16;
+    const int details = end - (l.compact ? 116 : 148);
+    l.place(IDC_PREVIEW_IMAGE, x, top, width, (selected ? details - 12 : end) - top);
+    l.place(IDC_PREVIEW_NAME, x, details, width, 24);
+    l.place(IDC_PREVIEW_INFO, x, details + 26, width, 20);
+    l.place(IDC_PREVIEW_PATH, x, details + 49, width, 20);
+    l.place(IDC_REVEAL_BTN, x, details + 81, width, 35);
+    l.place(IDC_PREVIEW_NOTE, x, end - 20, width, 20);
+    for (int id : {IDC_PREVIEW_NAME, IDC_PREVIEW_INFO, IDC_PREVIEW_PATH, IDC_REVEAL_BTN})
+        l.show(id, selected);
+    l.show(IDC_PREVIEW_NOTE, selected && !l.compact);
+}
 
 void layoutDialog(HWND hDlg) {
-    RECT client{};
-    GetClientRect(hDlg, &client);
-    const int w = MulDiv(client.right, 96, static_cast<int>(GetDpiForWindow(hDlg)));
-    const int h = MulDiv(client.bottom, 96, static_cast<int>(GetDpiForWindow(hDlg)));
-    const bool compact = h < 700;
-    const int headerShift = compact ? 28 : 0;
-    const int resultsShift = compact ? 52 : 0;
-    auto place = [hDlg](int id, int x, int y, int width, int height) {
-        MoveWindow(GetDlgItem(hDlg, id), scaled(hDlg, x), scaled(hDlg, y),
-                   scaled(hDlg, width), scaled(hDlg, height), TRUE);
-    };
-    place(IDC_TITLE, 24, 16, w - 48, 34);
-    place(IDC_SUBTITLE, 25, 54, w - 48, 22);
-    ShowWindow(GetDlgItem(hDlg, IDC_SUBTITLE), compact ? SW_HIDE : SW_SHOW);
-    place(IDC_FOLDER_PATH, 40, 98 - headerShift, w - 332, 24);
-    place(IDC_BROWSE_BTN, w - 276, 90 - headerShift, 118, 36);
-    place(IDC_SCAN_BTN, w - 146, 90 - headerShift, 106, 36);
-    place(IDC_STATUS, 40, 137 - headerShift, w - 80, 22);
-    place(IDC_PROGRESS, 40, 166 - headerShift, w - 80, 6);
-    const int cardWidth = (w - 72) / 3;
+    const auto* state = reinterpret_cast<DlgData*>(GetWindowLongPtrW(hDlg, GWLP_USERDATA));
+    const Layout l(hDlg);
+    const int x = l.margin, right = l.w - x;
+    l.place(IDC_TITLE, x + 48, 1, 130, l.header - 2);
+    l.place(IDC_SUBTITLE, x + 198, 1, 206, l.header - 2);
+    l.place(IDC_MENU_STATUS, right - 350, 1, 204, l.header - 2);
+    for (int id : {IDC_INSTALL_BTN, IDC_UNINSTALL_BTN})
+        l.place(id, right - 132, l.header / 2 - 17, 132, 34);
+
+    const bool ready = state && !state->folder.empty();
+    const int center = (l.scan + l.divider) / 2;
+    const int browse = right - (ready ? 278 : 156);
+    l.place(IDC_FOLDER_PATH, x + 78, center - 24, browse - x - 94, 25);
+    l.place(IDC_STATUS, x + 78, center + 3, browse - x - 94, 22);
+    l.place(IDC_BROWSE_BTN, browse, center - 19, 136, 38);
+    l.place(IDC_SCAN_BTN, right - 132, center - 19, 112, 38);
+    l.show(IDC_SCAN_BTN, ready);
+    l.place(IDC_PROGRESS, x + 20, l.divider - 2, right - x - 40, 4);
     const int labels[] = {IDC_FILES_LABEL, IDC_DUP_LABEL, IDC_SPACE_LABEL};
     const int values[] = {IDC_FILES_VALUE, IDC_DUP_VALUE, IDC_SPACE_VALUE};
     for (int i = 0; i < 3; ++i) {
-        const int x = 40 + i * (cardWidth + 12);
-        place(labels[i], x, 195 - headerShift, compact ? cardWidth / 2 : cardWidth - 32, 22);
-        place(values[i], x + (compact ? cardWidth / 2 : 0), compact ? 163 : 220,
-            compact ? cardWidth / 2 - 32 : cardWidth - 32, 30);
+        const int left = l.metricX(i) + 54, width = l.metricX(i + 1) - left - 32;
+        l.place(labels[i], left, l.metricY() - 25, width, 20);
+        l.place(values[i], left, l.metricY() - 5, width, 31);
     }
-    const int sideWidth = previewWidth(w), sideX = w - 24 - sideWidth;
-    const int listWidth = sideX - 40;
-    place(IDC_RESULTS_LABEL, 24, 270 - resultsShift, 94, 22);
-    place(IDC_HINT, 118, 270 - resultsShift, listWidth - 94, 22);
-    place(IDC_SEARCH_EDIT, 25, 300 - resultsShift, listWidth - 76, 30);
-    place(IDC_SEARCH_CLEAR, 25 + listWidth - 68, 300 - resultsShift, 66, 30);
-    place(IDC_LIST, 25, 341 - resultsShift, listWidth - 2, (std::max)(h - 442 + resultsShift, 80));
-    place(IDC_PREVIEW_TITLE, sideX, 270 - resultsShift, sideWidth, 22);
-    const int detailShift = compact ? 24 : 0;
-    place(IDC_PREVIEW_IMAGE, sideX + 16, 316 - resultsShift, sideWidth - 32,
-          (std::max)(h - 582 + resultsShift + detailShift, 54));
-    place(IDC_PREVIEW_NAME, sideX + 16, h - 250 + detailShift, sideWidth - 32, 24);
-    place(IDC_PREVIEW_INFO, sideX + 16, h - 221 + detailShift, sideWidth - 32, 22);
-    place(IDC_PREVIEW_PATH, sideX + 16, h - 194 + detailShift, sideWidth - 32, 22);
-    place(IDC_REVEAL_BTN, sideX + 16, h - 161 + detailShift, sideWidth - 32, 34);
-    place(IDC_PREVIEW_NOTE, sideX + 16, h - 119, sideWidth - 32, 18);
-    ShowWindow(GetDlgItem(hDlg, IDC_PREVIEW_NOTE), compact ? SW_HIDE : SW_SHOW);
-    place(IDC_MENU_STATUS, 24, h - 82, w - 48, 20);
-    place(IDC_INSTALL_BTN, 24, h - 54, 132, 34);
-    place(IDC_UNINSTALL_BTN, 168, h - 54, 132, 34);
-    place(IDC_DELETE_BTN, w - 282, h - 54, 154, 34);
-    place(IDC_CLOSE_BTN, w - 116, h - 54, 92, 34);
+    l.place(IDC_RESULTS_LABEL, x + 18, l.results + 2, 72, 54);
+    l.place(IDC_HINT, x + 98, l.results + 2, l.search - x - 106, 54);
+    l.place(IDC_SEARCH_EDIT, l.search + 34, l.results + 18, l.side - 100 - l.search, 23);
+    l.place(IDC_SEARCH_CLEAR, l.side - 64, l.results + 14, 30, 30);
+    l.place(IDC_LIST, x + 1, l.results + 58, l.side - x - 18, l.bottom - l.results - 68);
+    l.place(IDC_PREVIEW_TITLE, l.side + 18, l.results + 2, right - l.side - 36, 54);
+    layoutPreview(hDlg, state && state->previewRow >= 0);
+
+    const int footer = (l.bottom + l.h + (l.compact ? 12 : 18)) / 2;
+    l.place(IDC_CLEANUP_HINT, x + 28, footer - 16, right - x - 328, 32);
+    l.place(IDC_CLOSE_BTN, right - 282, footer - 19, 92, 38);
+    l.place(IDC_DELETE_BTN, right - 178, footer - 19, 178, 38);
     HWND list = GetDlgItem(hDlg, IDC_LIST);
-    ListView_SetColumnWidth(list, 0, scaled(hDlg, 80));
-    const int nameWidth = std::clamp(listWidth / 3, 140, 220);
-    ListView_SetColumnWidth(list, 1, scaled(hDlg, nameWidth));
-    ListView_SetColumnWidth(list, 2, (std::max)(scaled(hDlg, listWidth - nameWidth - 176), 80));
-    ListView_SetColumnWidth(list, 3, scaled(hDlg, 76));
-    InvalidateRect(hDlg, nullptr, TRUE);
+    const int width = l.side - x - 18;
+    const int nameWidth = std::clamp(width / 3, 140, 300);
+    ListView_SetColumnWidth(list, 0, l.px(100));
+    ListView_SetColumnWidth(list, 1, l.px(nameWidth));
+    ListView_SetColumnWidth(list, 2, l.px(width - nameWidth - 216));
+    ListView_SetColumnWidth(list, 3, l.px(96));
+    InvalidateRect(hDlg, nullptr, FALSE);
 }
 
 void paintDialog(HWND hDlg, DlgData& d, HDC printDC) {
@@ -96,67 +148,133 @@ void paintDialog(HWND hDlg, DlgData& d, HDC printDC) {
     HDC dc = printDC ? printDC : BeginPaint(hDlg, &ps);
     RECT client{};
     GetClientRect(hDlg, &client);
+    const Layout l(hDlg);
+    const int x = l.margin, right = l.w - x, footer = l.h - (l.compact ? 64 : 68);
     FillRect(dc, &client, d.background);
-    const int w = MulDiv(client.right, 96, static_cast<int>(GetDpiForWindow(hDlg)));
-    const int h = MulDiv(client.bottom, 96, static_cast<int>(GetDpiForWindow(hDlg)));
-    HGDIOBJ oldBrush = SelectObject(dc, d.card);
-    HPEN border = CreatePen(PS_SOLID, 1, RGB(226, 232, 240));
-    HGDIOBJ oldPen = SelectObject(dc, border);
-    auto panel = [&](int x, int y, int width, int height) {
-        RoundRect(dc, scaled(hDlg, x), scaled(hDlg, y), scaled(hDlg, x + width),
-                  scaled(hDlg, y + height), scaled(hDlg, 16), scaled(hDlg, 16));
+    ui::fill(dc, {0, 0, client.right, l.px(l.header)}, ui::surface);
+    ui::fill(dc, {0, l.px(l.header), client.right, l.px(l.header) + 1}, ui::line);
+    ui::fill(dc, {0, l.px(footer), client.right, client.bottom}, ui::surface);
+    ui::fill(dc, {0, l.px(footer), client.right, l.px(footer) + 1}, ui::line);
+    const auto tile = [&](int left, int cy, int size, COLORREF fill, wchar_t glyph, COLORREF ink) {
+        RECT r = l.rect(left, cy - size / 2, size, size);
+        ui::box(dc, r, fill, fill, l.px(10));
+        ui::symbol(dc, r, d.iconFont, glyph, ink);
     };
-    const bool compact = h < 700;
-    const int headerShift = compact ? 28 : 0;
-    const int resultsShift = compact ? 52 : 0;
-    panel(24, 82 - headerShift, w - 48, 98);
-    const int cardWidth = (w - 72) / 3;
-    for (int i = 0; i < 3; ++i)
-        panel(24 + i * (cardWidth + 12), 186 - headerShift, cardWidth, compact ? 46 : 70);
-    const int sideWidth = previewWidth(w), sideX = w - 24 - sideWidth;
-    panel(24, 340 - resultsShift, sideX - 40, (std::max)(h - 440 + resultsShift, 82));
-    panel(sideX, 300 - resultsShift, sideWidth, (std::max)(h - 400 + resultsShift, 82));
-    SelectObject(dc, oldPen);
-    SelectObject(dc, oldBrush);
-    DeleteObject(border);
+    tile(x, l.header / 2, 36, ui::accent, L'\uE8C8', ui::surface);
+    ui::fill(dc, l.rect(x + 182, l.header / 2 - 9, 1, 18), ui::line);
+    const bool filtered = !d.searchQuery.empty();
+    ui::symbol(dc, l.rect(x, footer, 19, l.h - footer), d.smallIconFont,
+               filtered ? L'\uE7BA' : L'\uEA18', filtered ? ui::danger : ui::accent);
+
+    const auto panel = [&](int left, int top, int end, int bottom) {
+        ui::box(dc, l.rect(left, top, end - left, bottom - top), ui::surface, ui::line, l.px(12));
+    };
+    panel(x, l.scan, right, l.results - (l.compact ? 12 : 16));
+    tile(x + 20, (l.scan + l.divider) / 2, 44, ui::mint, L'\uED25', ui::accent);
+    for (int i : {1, 2})
+        ui::fill(dc, l.rect(l.metricX(i) - 22, l.metricY() - 18, 1, 36), ui::line);
+    tile(l.metricX(0), l.metricY(), 40, RGB(231, 241, 255), L'\uE7C3', RGB(49, 99, 182));
+    tile(l.metricX(1), l.metricY(), 40, RGB(255, 241, 222), L'\uE8C8', RGB(176, 94, 18));
+    tile(l.metricX(2), l.metricY(), 40, ui::mint, L'\uE8C7', ui::accent);
+
+    panel(x, l.results, l.side - 16, l.bottom);
+    panel(l.side, l.results, right, l.bottom);
+    if (!d.result.groups.empty()) {
+        const bool focus = GetFocus() == GetDlgItem(hDlg, IDC_SEARCH_EDIT);
+        ui::box(dc, l.rect(l.search, l.results + 12, l.side - 32 - l.search, 34),
+                ui::surface, focus ? ui::accent : ui::line, l.px(7));
+        ui::symbol(dc, l.rect(l.search + 8, l.results + 12, 20, 34),
+                   d.smallIconFont, L'\uE721', focus ? ui::accent : ui::muted);
+    }
     if (!printDC) EndPaint(hDlg, &ps);
 }
 
+// 自绘按钮仍由系统处理键盘焦点、点击和捕获，仅补充悬停反馈。
+static LRESULT CALLBACK buttonFeedback(HWND button, UINT msg, WPARAM wp, LPARAM lp,
+                                       UINT_PTR id, DWORD_PTR hot) {
+    if (msg == WM_MOUSEMOVE && !hot) {
+        TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, button, 0};
+        if (TrackMouseEvent(&track)) {
+            SetWindowSubclass(button, buttonFeedback, id, 1);
+            InvalidateRect(button, nullptr, FALSE);
+        }
+    } else if (msg == WM_MOUSELEAVE || msg == WM_ENABLE) {
+        SetWindowSubclass(button, buttonFeedback, id, 0);
+        InvalidateRect(button, nullptr, FALSE);
+    } else if (msg == WM_NCDESTROY) {
+        RemoveWindowSubclass(button, buttonFeedback, id);
+    }
+    return DefSubclassProc(button, msg, wp, lp);
+}
+
+void initButtonFeedback(HWND hDlg) {
+    for (int id : {IDC_BROWSE_BTN, IDC_SCAN_BTN, IDC_REVEAL_BTN, IDC_DELETE_BTN,
+                   IDC_CLOSE_BTN, IDC_INSTALL_BTN, IDC_UNINSTALL_BTN, IDC_SEARCH_CLEAR})
+        SetWindowSubclass(GetDlgItem(hDlg, id), buttonFeedback, 1, 0);
+}
+
 void drawButton(const DRAWITEMSTRUCT& item, DlgData& d) {
+    DWORD_PTR hot = 0;
+    GetWindowSubclass(item.hwndItem, buttonFeedback, 1, &hot);
     const bool disabled = (item.itemState & ODS_DISABLED) != 0;
     const bool pressed = (item.itemState & ODS_SELECTED) != 0;
-    const bool primary = item.CtlID == IDC_SCAN_BTN;
-    const bool danger = item.CtlID == IDC_DELETE_BTN;
-    COLORREF fill = primary ? RGB(37, 99, 235) : danger ? RGB(255, 241, 242) : RGB(255, 255, 255);
-    COLORREF textColor = primary ? RGB(255, 255, 255) : danger ? RGB(190, 40, 55) : RGB(51, 65, 85);
-    if (pressed) fill = primary ? RGB(29, 78, 216) : RGB(226, 232, 240);
-    if (disabled) { fill = RGB(235, 239, 245); textColor = RGB(148, 163, 184); }
-    FillRect(item.hDC, &item.rcItem,
-        item.CtlID == IDC_SCAN_BTN || item.CtlID == IDC_BROWSE_BTN || item.CtlID == IDC_REVEAL_BTN
-            ? d.card : d.background);
-    HBRUSH brush = CreateSolidBrush(fill);
-    HPEN pen = CreatePen(PS_SOLID, 1, primary && !disabled ? fill : RGB(217, 225, 235));
-    HGDIOBJ oldBrush = SelectObject(item.hDC, brush);
-    HGDIOBJ oldPen = SelectObject(item.hDC, pen);
-    HGDIOBJ oldFont = SelectObject(item.hDC, d.bodyFont);
-    RoundRect(item.hDC, item.rcItem.left, item.rcItem.top, item.rcItem.right,
-              item.rcItem.bottom, scaled(item.hwndItem, 10), scaled(item.hwndItem, 10));
-    wchar_t text[80]{};
-    GetWindowTextW(item.hwndItem, text, static_cast<int>(std::size(text)));
-    SetBkMode(item.hDC, TRANSPARENT);
-    SetTextColor(item.hDC, textColor);
+    const int id = item.CtlID;
+    const bool primary = id == IDC_SCAN_BTN || (id == IDC_BROWSE_BTN && d.folder.empty());
+    const bool danger = id == IDC_DELETE_BTN;
+    const bool clear = id == IDC_SEARCH_CLEAR;
+    HDC dc = item.hDC;
+    const int saved = SaveDC(dc);
+    const auto px = [&](int n) { return scaled(item.hwndItem, n); };
+    FillRect(dc, &item.rcItem, d.card);
+    COLORREF fill = pressed ? ui::mint : hot ? ui::canvas : ui::surface;
+    COLORREF color = hot ? ui::accent : ui::ink;
+    COLORREF border = hot ? ui::accent : RGB(203, 215, 224);
+    if (primary || danger) {
+        fill = primary ? (pressed ? RGB(0, 84, 80) : hot ? RGB(0, 100, 94) : ui::accent)
+                      : (pressed ? RGB(152, 34, 46) : hot ? RGB(173, 42, 55) : ui::danger);
+        border = fill;
+        color = ui::surface;
+    }
+    if (disabled) {
+        fill = border = RGB(235, 240, 244);
+        color = RGB(128, 145, 159);
+    }
+    if (clear) {
+        if (disabled) { RestoreDC(dc, saved); return; }
+        border = fill;
+        color = hot ? ui::accent : ui::muted;
+    }
+    ui::box(dc, item.rcItem, fill, border, px(7));
+    wchar_t glyph = 0;
+    switch (id) {
+    case IDC_BROWSE_BTN: glyph = L'\uED25'; break;
+    case IDC_SCAN_BTN: glyph = d.scanning ? L'\uE71A' : L'\uE72C'; break;
+    case IDC_REVEAL_BTN: glyph = L'\uE8A7'; break;
+    case IDC_DELETE_BTN: glyph = d.cleaning ? L'\uE71A' : L'\uE74D'; break;
+    case IDC_SEARCH_CLEAR: glyph = L'\uE711'; break;
+    }
     RECT textRect = item.rcItem;
-    DrawTextW(item.hDC, text, -1, &textRect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(dc, d.bodyFont);
+    wchar_t text[80]{};
+    if (!clear) GetWindowTextW(item.hwndItem, text, static_cast<int>(std::size(text)));
+    if (glyph) {
+        SIZE extent{};
+        GetTextExtentPoint32W(dc, text, lstrlenW(text), &extent);
+        RECT icon = item.rcItem;
+        icon.left = (icon.right - extent.cx - px(clear ? 16 : 24)) / 2;
+        icon.right = icon.left + px(16);
+        ui::symbol(dc, icon, d.smallIconFont, glyph, color);
+        textRect.left += px(24);
+    }
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, color);
+    DrawTextW(dc, text, -1, &textRect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     if ((item.itemState & ODS_FOCUS) && !(item.itemState & ODS_NOFOCUSRECT)) {
         RECT focus = item.rcItem;
-        InflateRect(&focus, -4, -4);
-        DrawFocusRect(item.hDC, &focus);
+        InflateRect(&focus, -px(4), -px(4));
+        DrawFocusRect(dc, &focus);
     }
-    SelectObject(item.hDC, oldBrush);
-    SelectObject(item.hDC, oldPen);
-    SelectObject(item.hDC, oldFont);
-    DeleteObject(brush);
-    DeleteObject(pen);
+    RestoreDC(dc, saved);
 }
 
 void setSummary(HWND hDlg, int files, int duplicates, uint64_t bytes) {
@@ -187,19 +305,19 @@ static INT_PTR colorDialogControl(DlgData* d, WPARAM wp, LPARAM lp) {
     if (!d) return FALSE;
     HDC dc = reinterpret_cast<HDC>(wp);
     int id = GetDlgCtrlID(reinterpret_cast<HWND>(lp));
-    bool card = id == IDC_FOLDER_PATH || id == IDC_STATUS ||
-        (id >= IDC_PREVIEW_NAME && id <= IDC_PREVIEW_PATH) || id == IDC_PREVIEW_NOTE ||
-        (id >= IDC_FILES_LABEL && id <= IDC_SPACE_VALUE);
-    COLORREF color = RGB(100, 116, 139);
-    if (id == IDC_TITLE || id == IDC_FOLDER_PATH || id == IDC_RESULTS_LABEL ||
-        id == IDC_PREVIEW_TITLE || id == IDC_PREVIEW_NAME)
-        color = RGB(30, 41, 59);
-    if (id == IDC_FILES_VALUE) color = RGB(37, 99, 235);
-    if (id == IDC_DUP_VALUE) color = RGB(190, 40, 55);
-    if (id == IDC_SPACE_VALUE) color = RGB(24, 125, 88);
+    COLORREF color = ui::ink;
+    switch (id) {
+    case IDC_SUBTITLE: case IDC_HINT: case IDC_STATUS: case IDC_MENU_STATUS:
+    case IDC_PREVIEW_NOTE: case IDC_PREVIEW_INFO: case IDC_PREVIEW_PATH:
+    case IDC_FILES_LABEL: case IDC_DUP_LABEL: case IDC_SPACE_LABEL:
+        color = ui::muted;
+        break;
+    case IDC_SPACE_VALUE: color = ui::accent; break;
+    case IDC_CLEANUP_HINT: color = d->searchQuery.empty() ? ui::muted : ui::danger; break;
+    }
     SetTextColor(dc, color);
-    SetBkColor(dc, card ? RGB(255, 255, 255) : RGB(245, 247, 251));
-    return reinterpret_cast<INT_PTR>(card ? d->card : d->background);
+    SetBkColor(dc, ui::surface);
+    return reinterpret_cast<INT_PTR>(d->card);
 }
 
 INT_PTR handleDialogAppearance(HWND hDlg, DlgData* d, UINT msg, WPARAM wp, LPARAM lp) {
@@ -234,6 +352,7 @@ INT_PTR handleDialogAppearance(HWND hDlg, DlgData* d, UINT msg, WPARAM wp, LPARA
         if (d) return reinterpret_cast<INT_PTR>(d->background);
         break;
 
+    case WM_CTLCOLOREDIT:
     case WM_CTLCOLORSTATIC:
         return colorDialogControl(d, wp, lp);
 

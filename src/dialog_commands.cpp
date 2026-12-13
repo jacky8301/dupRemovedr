@@ -37,6 +37,8 @@ INT_PTR handleDialogCommand(HWND hDlg, DlgData* d, WPARAM wp) {
     if (d && d->closeAfterWork && command != IDC_CLOSE_BTN && command != IDCANCEL) return TRUE;
     switch (command) {
     case IDC_SEARCH_EDIT:
+        if (HIWORD(wp) == EN_SETFOCUS || HIWORD(wp) == EN_KILLFOCUS)
+            InvalidateRect(hDlg, nullptr, FALSE);
         if (HIWORD(wp) == EN_CHANGE && d && !d->scanning && !d->cleaning) {
             HWND edit = GetDlgItem(hDlg, IDC_SEARCH_EDIT);
             std::wstring query(GetWindowTextLengthW(edit) + 1, L'\0');

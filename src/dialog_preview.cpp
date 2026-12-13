@@ -4,10 +4,9 @@
 #include <shlobj.h>
 
 void drawPreview(const DRAWITEMSTRUCT& item, DlgData& d) {
-    HBRUSH background = CreateSolidBrush(RGB(241, 245, 249));
-    FillRect(item.hDC, &item.rcItem, background);
-    DeleteObject(background);
     const int saved = SaveDC(item.hDC);
+    FillRect(item.hDC, &item.rcItem, d.card);
+    ui::box(item.hDC, item.rcItem, ui::canvas, ui::canvas, scaled(item.hwndItem, 9));
     RECT rect = item.rcItem;
     InflateRect(&rect, -scaled(item.hwndItem, 12), -scaled(item.hwndItem, 12));
     if (!d.preview.pixels.empty()) {
@@ -29,22 +28,31 @@ void drawPreview(const DRAWITEMSTRUCT& item, DlgData& d) {
             0, 0, d.preview.width, d.preview.height, d.preview.pixels.data(), &info, DIB_RGB_COLORS, SRCCOPY);
     } else {
         SelectObject(item.hDC, d.bodyFont);
-        SetTextColor(item.hDC, RGB(100, 116, 139));
+        SetTextColor(item.hDC, ui::muted);
         SetBkMode(item.hDC, TRANSPARENT);
         const auto& text = d.preview.message;
         RECT measured = rect;
         DrawTextW(item.hDC, text.c_str(), -1, &measured, DT_CENTER | DT_WORDBREAK | DT_CALCRECT | DT_NOPREFIX);
-        rect.top += (std::max)(0L, (rect.bottom - rect.top - (measured.bottom - measured.top)) / 2);
+        const int space = rect.bottom - rect.top - (measured.bottom - measured.top);
+        const int iconHeight = space >= scaled(item.hwndItem, 72) ? scaled(item.hwndItem, 56) : 0;
+        rect.top += (std::max)(0, (space - iconHeight) / 2);
+        if (iconHeight) {
+            RECT icon = rect;
+            icon.bottom = icon.top + scaled(item.hwndItem, 40);
+            ui::symbol(item.hDC, icon, d.largeIconFont, L'\uEB9F', RGB(126, 150, 168));
+            rect.top += iconHeight;
+        }
         DrawTextW(item.hDC, text.c_str(), -1, &rect, DT_CENTER | DT_WORDBREAK | DT_NOPREFIX);
     }
     RestoreDC(item.hDC, saved);
 }
 
 void selectPreview(HWND hDlg, DlgData& d, int row) {
+    const bool hadSelection = d.previewRow >= 0;
     d.preview = {};
     d.previewRow = -1;
     d.previewPath.clear();
-    d.preview.message = L"选择一张图片\n在此查看预览";
+    d.preview.message = L"单击文件查看预览\n双击在资源管理器中定位";
     SetDlgItemTextW(hDlg, IDC_PREVIEW_TITLE, L"文件预览");
     SetDlgItemTextW(hDlg, IDC_PREVIEW_NAME, L"尚未选择文件");
     SetDlgItemTextW(hDlg, IDC_PREVIEW_INFO, L"单击左侧结果查看详情");
@@ -66,6 +74,7 @@ void selectPreview(HWND hDlg, DlgData& d, int row) {
         }
     }
     d.previewRequest = d.previewLoader.select(available ? d.previewPath : L"");
+    if (hadSelection != (d.previewRow >= 0)) layoutPreview(hDlg, d.previewRow >= 0);
     EnableWindow(GetDlgItem(hDlg, IDC_REVEAL_BTN), available && !d.cleaning && !d.scanning);
     SetDlgItemTextW(hDlg, IDC_PREVIEW_IMAGE, d.preview.message.c_str());
     InvalidateRect(GetDlgItem(hDlg, IDC_PREVIEW_IMAGE), nullptr, FALSE);

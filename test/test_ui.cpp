@@ -8,6 +8,11 @@
 
 // 先运行 benchmark_scanner 准备数据，再在构建目录运行本测试。
 
+// 测试窗口本身隐藏，只核对子控件的显示状态。
+static bool shown(HWND window, int id) {
+    return (GetWindowLongPtrW(GetDlgItem(window, id), GWL_STYLE) & WS_VISIBLE) != 0;
+}
+
 static bool snapshot(HWND window, const wchar_t* filename) {
     auto* state = reinterpret_cast<DlgData*>(GetWindowLongPtrW(window, GWLP_USERDATA));
     RECT client{};
@@ -18,6 +23,7 @@ static bool snapshot(HWND window, const wchar_t* filename) {
     HGDIOBJ old = SelectObject(memory, bitmap);
     paintDialog(window, *state, memory);
     bool fits = true;
+    std::vector<RECT> occupied;
     for (HWND child = GetWindow(window, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
         if (!(GetWindowLongPtrW(child, GWL_STYLE) & WS_VISIBLE)) continue;
         RECT rect{};
@@ -25,6 +31,15 @@ static bool snapshot(HWND window, const wchar_t* filename) {
         MapWindowPoints(nullptr, window, reinterpret_cast<POINT*>(&rect), 2);
         fits &= rect.left >= 0 && rect.top >= 0 && rect.right <= client.right &&
                 rect.bottom <= client.bottom && rect.right > rect.left && rect.bottom > rect.top;
+        for (const RECT& other : occupied) {
+            RECT overlap{};
+            if (IntersectRect(&overlap, &other, &rect)) {
+                std::printf("%ls: control %d overlaps at (%ld, %ld)\n",
+                            filename, GetDlgCtrlID(child), overlap.left, overlap.top);
+                fits = false;
+            }
+        }
+        occupied.push_back(rect);
         int saved = SaveDC(memory);
         SetViewportOrgEx(memory, rect.left, rect.top, nullptr);
         IntersectClipRect(memory, 0, 0, rect.right - rect.left, rect.bottom - rect.top);
@@ -92,6 +107,10 @@ static bool previewScenario(HWND window, DlgData& state) {
     ok &= ListView_GetItemCount(list) == 2;
     ok &= waitForPreview(state);
     ok &= snapshot(window, L"ui-search-minimum.png");
+    SetDlgItemTextW(window, IDC_SEARCH_EDIT, L"unmatched-file");
+    ok &= ListView_GetItemCount(list) == 0 && !shown(window, IDC_REVEAL_BTN);
+    ok &= shown(window, IDC_SEARCH_EDIT) && IsWindowEnabled(GetDlgItem(window, IDC_SEARCH_CLEAR));
+    ok &= snapshot(window, L"ui-no-match.png");
     SendMessageW(window, WM_COMMAND, IDC_SEARCH_CLEAR, 0);
     ListView_SetItemState(list, 1, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
     ok &= waitForPreview(state) && state.preview.pixels.empty() && !state.preview.message.empty();
@@ -118,20 +137,31 @@ int main() {
                                     nullptr, DlgProc, 0);
     if (!window) return 2;
     bool ok = snapshot(window, L"ui-ready.png");
+    ok &= shown(window, IDC_BROWSE_BTN) && !shown(window, IDC_SCAN_BTN);
+    ok &= shown(window, IDC_INSTALL_BTN) != shown(window, IDC_UNINSTALL_BTN);
+    ok &= !shown(window, IDC_SEARCH_EDIT) && !shown(window, IDC_REVEAL_BTN);
     auto* state = reinterpret_cast<DlgData*>(GetWindowLongPtrW(window, GWLP_USERDATA));
     const auto root = std::filesystem::current_path() / L"benchmark-data";
     startScan(window, *state, root.wstring());
+    ok &= snapshot(window, L"ui-scanning.png");
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     while (state->scanning && std::chrono::steady_clock::now() < deadline) {
         pumpMessages();
         Sleep(1);
     }
     ok &= !state->scanning && state->result.totalFiles == 80 && state->result.totalDup == 7;
+    ok &= shown(window, IDC_SEARCH_EDIT) && shown(window, IDC_SCAN_BTN);
     ok &= SendDlgItemMessageW(window, IDC_PROGRESS, PBM_GETPOS, 0, 0) == 1000;
     ok &= snapshot(window, L"ui-completed.png");
     ok &= previewScenario(window, *state);
     SetWindowPos(window, nullptr, 0, 0, scaled(window, 860), scaled(window, 680), SWP_NOMOVE | SWP_NOZORDER);
     ok &= snapshot(window, L"ui-minimum.png");
+    // 覆盖紧凑布局切换的前后两种高度。
+    for (int height : {750, 770}) {
+        SetWindowPos(window, nullptr, 0, 0, scaled(window, 960), scaled(window, height),
+                     SWP_NOMOVE | SWP_NOZORDER);
+        ok &= snapshot(window, height == 750 ? L"ui-compact.png" : L"ui-regular.png");
+    }
     state->cancelled.store(true);
     if (state->worker.joinable()) state->worker.join();
     DestroyWindow(window);

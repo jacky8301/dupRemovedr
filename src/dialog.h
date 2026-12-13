@@ -1,6 +1,7 @@
 #pragma once
 
 #include "resource.h"
+#include "dialog_style.h"
 #include "scanner.h"
 #include "image_preview.h"
 #include "cleanup.h"
@@ -64,8 +65,13 @@ struct DlgData {
     HFONT           bodyFont = nullptr;
     HFONT           titleFont = nullptr;
     HFONT           numberFont = nullptr;
-    HBRUSH          background = CreateSolidBrush(RGB(245, 247, 251));
-    HBRUSH          card = CreateSolidBrush(RGB(255, 255, 255));
+    HFONT           headingFont = nullptr;
+    HFONT           captionFont = nullptr;
+    HFONT           iconFont = nullptr;
+    HFONT           smallIconFont = nullptr;
+    HFONT           largeIconFont = nullptr;
+    HBRUSH          background = CreateSolidBrush(ui::canvas);
+    HBRUSH          card = CreateSolidBrush(ui::surface);
     bool            closeAfterWork = false;
     ImagePreview    previewLoader;
     PreviewImage    preview;
@@ -78,6 +84,11 @@ struct DlgData {
         DeleteObject(bodyFont);
         DeleteObject(titleFont);
         DeleteObject(numberFont);
+        DeleteObject(headingFont);
+        DeleteObject(captionFont);
+        DeleteObject(iconFont);
+        DeleteObject(smallIconFont);
+        DeleteObject(largeIconFont);
         DeleteObject(background);
         DeleteObject(card);
         if (rowHeightImages) ImageList_Destroy(rowHeightImages);
@@ -88,7 +99,9 @@ struct DlgData {
 int scaled(HWND window, int value);
 std::wstring fmtSize(uint64_t bytes);
 void updateFonts(HWND hDlg, DlgData& d);
+void initButtonFeedback(HWND hDlg);
 void layoutDialog(HWND hDlg);
+void layoutPreview(HWND hDlg, bool selected);
 void paintDialog(HWND hDlg, DlgData& d, HDC printDC = nullptr);
 void drawButton(const DRAWITEMSTRUCT& item, DlgData& d);
 INT_PTR handleDialogAppearance(HWND hDlg, DlgData* d, UINT msg, WPARAM wp, LPARAM lp);

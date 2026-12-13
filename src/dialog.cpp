@@ -1,4 +1,5 @@
 #include "dialog.h"
+#include <algorithm>
 #include <shellapi.h>
 #include <uxtheme.h>
 
@@ -54,7 +55,8 @@ static INT_PTR initializeDialog(HWND hDlg) {
     HWND hList = GetDlgItem(hDlg, IDC_LIST);
     initListView(hList);
     SendDlgItemMessageW(hDlg, IDC_SEARCH_EDIT, EM_SETCUEBANNER, TRUE,
-        reinterpret_cast<LPARAM>(L"搜索文件名，显示匹配的完整分组"));
+        reinterpret_cast<LPARAM>(L"搜索文件名"));
+    initButtonFeedback(hDlg);
     updateFonts(hDlg, *d);
     selectPreview(hDlg, *d, -1);
     if (!SetTimer(hDlg, PREVIEW_TIMER, 80, nullptr)) {
@@ -62,14 +64,18 @@ static INT_PTR initializeDialog(HWND hDlg) {
         return TRUE;
     }
     SetWindowTheme(GetDlgItem(hDlg, IDC_PROGRESS), L"", L"");
-    SendDlgItemMessageW(hDlg, IDC_PROGRESS, PBM_SETBARCOLOR, 0, RGB(37, 99, 235));
-    SendDlgItemMessageW(hDlg, IDC_PROGRESS, PBM_SETBKCOLOR, 0, RGB(231, 237, 247));
-    RECT initial{};
-    GetWindowRect(hDlg, &initial);
-    const int width = scaled(hDlg, 1160), height = scaled(hDlg, 820);
+    SendDlgItemMessageW(hDlg, IDC_PROGRESS, PBM_SETBARCOLOR, 0, ui::accent);
+    SendDlgItemMessageW(hDlg, IDC_PROGRESS, PBM_SETBKCOLOR, 0, ui::canvas);
+    MONITORINFO monitor{};
+    monitor.cbSize = sizeof(monitor);
+    if (!GetMonitorInfoW(MonitorFromWindow(hDlg, MONITOR_DEFAULTTONEAREST), &monitor))
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &monitor.rcWork, 0);
+    const auto& work = monitor.rcWork;
+    const int width = (std::min)(scaled(hDlg, 1160), int(work.right - work.left));
+    const int height = (std::min)(scaled(hDlg, 820), int(work.bottom - work.top));
     SetWindowPos(hDlg, nullptr,
-        initial.left + (initial.right - initial.left - width) / 2,
-        initial.top + (initial.bottom - initial.top - height) / 2,
+        work.left + (work.right - work.left - width) / 2,
+        work.top + (work.bottom - work.top - height) / 2,
         width, height, SWP_NOZORDER | SWP_NOACTIVATE);
     layoutDialog(hDlg);
     setProgressMarquee(hDlg, false);
@@ -86,9 +92,8 @@ static INT_PTR initializeDialog(HWND hDlg) {
     LocalFree(argv);
 
     if (d->folder.empty()) {
-        SetDlgItemTextW(hDlg, IDC_FOLDER_PATH, L"请选择需要扫描的文件夹");
-        SetDlgItemTextW(hDlg, IDC_STATUS,
-                        L"选择文件夹开始扫描，也可从资源管理器右键菜单启动");
+        SetDlgItemTextW(hDlg, IDC_FOLDER_PATH, L"尚未选择文件夹");
+        SetDlgItemTextW(hDlg, IDC_STATUS, L"选择文件夹后自动扫描，包含所有子文件夹");
     } else {
         startScan(hDlg, *d, d->folder);
     }

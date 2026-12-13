@@ -35,3 +35,4 @@
 #define IDC_PREVIEW_NOTE    129
 #define IDC_SEARCH_EDIT     130
 #define IDC_SEARCH_CLEAR    131
+#define IDC_CLEANUP_HINT    132

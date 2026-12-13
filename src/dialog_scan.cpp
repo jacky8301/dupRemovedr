@@ -48,9 +48,9 @@ static void scanThread(HWND hDlg, std::wstring folder) {
 
 void updateContextMenuState(HWND hDlg, bool scanning) {
     bool registered = isContextMenuRegistered();
-    SetDlgItemTextW(hDlg, IDC_MENU_STATUS,
-                    registered ? L"已添加资源管理器右键菜单"
-                               : L"可添加资源管理器右键菜单，方便快速扫描文件夹");
+    SetDlgItemTextW(hDlg, IDC_MENU_STATUS, registered ? L"资源管理器右键菜单已启用" : L"从资源管理器快速扫描");
+    ShowWindow(GetDlgItem(hDlg, IDC_INSTALL_BTN), registered ? SW_HIDE : SW_SHOWNA);
+    ShowWindow(GetDlgItem(hDlg, IDC_UNINSTALL_BTN), registered ? SW_SHOWNA : SW_HIDE);
     EnableWindow(GetDlgItem(hDlg, IDC_INSTALL_BTN), !scanning && !registered);
     EnableWindow(GetDlgItem(hDlg, IDC_UNINSTALL_BTN), !scanning && registered);
 }
@@ -64,14 +64,23 @@ void updateScanControls(HWND hDlg, DlgData* d) {
 
     EnableWindow(GetDlgItem(hDlg, IDC_BROWSE_BTN), !busy);
     EnableWindow(GetDlgItem(hDlg, IDC_SCAN_BTN), !cleaning && (scanning || hasFolder));
-    SetDlgItemTextW(hDlg, IDC_SCAN_BTN, scanning ? L"取消扫描" : L"开始扫描");
+    SetDlgItemTextW(hDlg, IDC_SCAN_BTN, scanning ? L"取消扫描" : L"重新扫描");
+    SetDlgItemTextW(hDlg, IDC_BROWSE_BTN, hasFolder ? L"更换文件夹" : L"选择文件夹");
+    SetDlgItemTextW(hDlg, IDC_CLEANUP_HINT, d && !d->searchQuery.empty()
+        ? L"清理范围包含搜索结果以外的所有重复副本"
+        : L"每组保留一份文件，其余副本将移入回收站");
     EnableWindow(GetDlgItem(hDlg, IDC_DELETE_BTN), cleaning ? !d->cancelled.load() : !scanning && hasDuplicates);
     SetDlgItemTextW(hDlg, IDC_DELETE_BTN, cleaning ? L"停止清理" : L"清理全部重复副本");
-    EnableWindow(GetDlgItem(hDlg, IDC_SEARCH_EDIT), !busy && d && !d->result.groups.empty());
+    const bool searchable = d && !d->result.groups.empty();
+    ShowWindow(GetDlgItem(hDlg, IDC_SEARCH_EDIT), searchable ? SW_SHOWNA : SW_HIDE);
+    ShowWindow(GetDlgItem(hDlg, IDC_SEARCH_CLEAR), searchable ? SW_SHOWNA : SW_HIDE);
+    EnableWindow(GetDlgItem(hDlg, IDC_SEARCH_EDIT), !busy && searchable);
     EnableWindow(GetDlgItem(hDlg, IDC_SEARCH_CLEAR), !busy && d && !d->searchQuery.empty());
     EnableWindow(GetDlgItem(hDlg, IDC_REVEAL_BTN), !busy && d && d->previewRow >= 0 &&
         !d->items[d->visibleRows[d->previewRow]].removed);
     updateContextMenuState(hDlg, busy);
+    InvalidateRect(hDlg, nullptr, FALSE);
+    InvalidateRect(GetDlgItem(hDlg, IDC_LIST), nullptr, FALSE);
 }
 
 void cancelScan(HWND hDlg, DlgData& d) {
@@ -145,7 +154,8 @@ void startScan(HWND hDlg, DlgData& d, const std::wstring& folder) {
     d.scanning = true;
     d.scanError.clear();
     SetDlgItemTextW(hDlg, IDC_SEARCH_EDIT, L"");
-    SetDlgItemTextW(hDlg, IDC_HINT, L"单击预览 · 双击定位 · 绿色保留");
+    SetDlgItemTextW(hDlg, IDC_HINT, L"");
+    layoutDialog(hDlg);
 
     SetDlgItemTextW(hDlg, IDC_FOLDER_PATH, d.folder.c_str());
     SetDlgItemTextW(hDlg, IDC_STATUS, L"正在枚举目录并筛选候选文件…");
