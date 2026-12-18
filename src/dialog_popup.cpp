@@ -106,7 +106,7 @@ void paintPopup(HWND window, HDC dc, const Popup& p) {
     RECT client{};
     GetClientRect(window, &client);
     ui::fill(dc, client, ui::surface);
-    paintTitleBar(window, dc, p.titleFont);
+    paintWindowFrame(window, dc, p.titleFont);
     if (p.shortcuts()) return;
     const bool info = p.content.kind == PopupKind::Information;
     const bool error = p.content.kind == PopupKind::Error;

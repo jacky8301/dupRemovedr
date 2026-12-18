@@ -114,7 +114,7 @@ HFONT makeUiFont(HWND window, int size, int weight, const wchar_t* face = L"Micr
 inline constexpr int popupTitleBarHeight = 48;
 int mainTitleBarHeight(int height);
 void initTitleBar(HWND window);
-void paintTitleBar(HWND window, HDC dc, HFONT titleFont);
+void paintWindowFrame(HWND window, HDC dc, HFONT titleFont);
 std::wstring fmtSize(uint64_t bytes);
 void updateFonts(HWND hDlg, DlgData& d);
 void initButtonFeedback(HWND hDlg);

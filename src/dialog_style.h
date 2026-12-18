@@ -78,6 +78,7 @@ inline void check(HDC dc, RECT rect, HFONT font, bool checked, bool mixed, bool 
 }
 
 // 装饰图形使用矢量绘制，随窗口和显示器缩放。
+void drawWindowBorder(HDC dc, RECT rect, UINT dpi, bool active, bool roundCorners);
 void drawLogo(HDC dc, RECT rect);
 void drawFolderArt(HDC dc, RECT rect);
 void dropBorder(HDC dc, RECT rect, bool hot, int radius);

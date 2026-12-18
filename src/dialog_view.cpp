@@ -371,13 +371,13 @@ void paintDialog(HWND hDlg, DlgData& d, HDC printDC) {
     if (!buffer) dc = target;
     const Layout l(hDlg);
     FillRect(dc, &client, d.background);
-    paintTitleBar(hDlg, dc, d.titleFont);
     if (d.folder.empty()) drawWelcome(dc, l, d);
     else {
         drawScanPanel(dc, l, d);
         if (d.hasGroups()) drawWorkspace(dc, l, d);
         else drawScanState(dc, l, d);
     }
+    paintWindowFrame(hDlg, dc, d.titleFont);
     if (buffer) EndBufferedPaint(buffer, TRUE);
     if (!printDC) EndPaint(hDlg, &ps);
 }

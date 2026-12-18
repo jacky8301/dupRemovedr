@@ -66,6 +66,27 @@ void sheet(Graphics& g, REAL x, REAL y, REAL angle, bool photo) {
 
 namespace ui {
 
+void drawWindowBorder(HDC dc, RECT rect, UINT dpi, bool active, bool roundCorners) {
+    const REAL scale = dpi / 96.f;
+    const REAL width = rect.right - rect.left - scale, height = rect.bottom - rect.top - scale;
+    if (width <= 0 || height <= 0) return;
+
+    Graphics g(dc);
+    g.SetSmoothingMode(SmoothingModeAntiAlias);
+    LinearGradientBrush tint(Point(0, rect.top), Point(0, rect.bottom),
+        color(active ? RGB(126, 160, 233) : RGB(178, 193, 216)),
+        color(active ? RGB(173, 191, 221) : border));
+    Pen pen(&tint, scale);
+    // 描边中心对齐像素，避免最外侧半条线被客户区裁掉。
+    const REAL inset = (scale - 1.f) / 2;
+    GraphicsPath frame;
+    if (roundCorners && width > 16 * scale && height > 16 * scale)
+        rounded(frame, rect.left + inset, rect.top + inset, width, height, 7.5f * scale);
+    else
+        frame.AddRectangle(RectF(rect.left + inset, rect.top + inset, width, height));
+    g.DrawPath(&pen, &frame);
+}
+
 void drawLogo(HDC dc, RECT rect) {
     Graphics g(dc);
     setupCanvas(g, rect, 40, 40);

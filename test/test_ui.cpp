@@ -60,7 +60,14 @@ static bool snapshot(HWND window, const wchar_t* filename) {
     HBITMAP bitmap = CreateCompatibleBitmap(screen, client.right, client.bottom);
     HGDIOBJ old = SelectObject(memory, bitmap);
     SendMessageW(window, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(memory), PRF_CLIENT);
-    bool fits = true;
+    // 对比四边与内侧底色，确保标题栏和结果页底栏没有覆盖描边。
+    const int x = client.right / 2, y = client.bottom / 2, inset = scaled(window, 4);
+    const bool framed = GetPixel(memory, x, 0) != GetPixel(memory, x, inset) &&
+        GetPixel(memory, x, client.bottom - 1) != GetPixel(memory, x, client.bottom - inset) &&
+        GetPixel(memory, 0, y) != GetPixel(memory, inset, y) &&
+        GetPixel(memory, client.right - 1, y) != GetPixel(memory, client.right - inset, y);
+    bool fits = framed == !IsZoomed(window);
+    if (!fits) std::printf("%ls 窗口边框绘制异常\n", filename);
     std::vector<RECT> occupied;
     for (HWND child = GetWindow(window, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
         if (!(GetWindowLongPtrW(child, GWL_STYLE) & WS_VISIBLE)) continue;
@@ -180,10 +187,10 @@ static void clickHeader(HWND list, int column) {
 }
 
 // 仅切换测试线程输入队列的按键状态，不向桌面或其他进程发送按键。
-static void ctrlKey(HWND control, WPARAM key) {
+static void pressKey(HWND control, WPARAM key, bool ctrl = false) {
     BYTE original[256]{}, pressed[256]{};
     GetKeyboardState(original);
-    pressed[VK_CONTROL] = 0x80;
+    if (ctrl) pressed[VK_CONTROL] = 0x80;
     SetKeyboardState(pressed);
     SendMessageW(control, WM_KEYDOWN, key, 1);
     SetKeyboardState(original);
@@ -251,7 +258,7 @@ static bool previewScenario(HWND window, DlgData& state) {
     resize(840, 620);
     ok &= snapshot(window, L"ui-preview-minimum.png");
     SetDlgItemTextW(window, IDC_SEARCH_EDIT, L"假期");
-    ctrlKey(list, 'F');
+    pressKey(list, 'F', true);
     ok &= expect(SendDlgItemMessageW(window, IDC_SEARCH_EDIT, EM_GETSEL, 0, 0) == MAKELONG(0, 2),
                  "Ctrl+F 选中当前搜索词");
     ok &= expect(ListView_GetItemCount(list) == 3 && state.results.selection().count == 2 &&
@@ -265,17 +272,17 @@ static bool previewScenario(HWND window, DlgData& state) {
     SendMessageW(window, WM_COMMAND, IDCANCEL, 0);
     ok &= expect(state.results.query().empty() && state.results.rows() == 9 && !state.closeAfterWork,
                  "按 Esc 恢复全部分组且不会关闭窗口");
-    SendDlgItemMessageW(window, IDC_SEARCH_EDIT, WM_KEYDOWN, VK_RETURN, 1);
+    pressKey(GetDlgItem(window, IDC_SEARCH_EDIT), VK_RETURN);
     SendMessageW(window, WM_COMMAND, IDC_NEXT_BTN, 0);
     ok &= expect(waitForPreview(state) && state.previewId == 1 && state.preview.pixels.empty() &&
                  !state.preview.message.empty(), "组内下一份指向正确的文件并处理缺失图片");
-    ctrlKey(list, 'K');
+    pressKey(list, 'K', true);
     ok &= expect(state.results.kept(1) && state.results.item(0).checked &&
                  !IsWindowEnabled(GetDlgItem(window, IDC_KEEP_BTN)), "一键切换本组保留文件");
     SendMessageW(window, WM_COMMAND, IDC_PREVIOUS_BTN, 0);
     ok &= expect(state.previewId == 0 && !IsWindowEnabled(GetDlgItem(window, IDC_PREVIOUS_BTN)),
                  "组内第一份不能再向前翻页");
-    SendMessageW(list, WM_KEYDOWN, VK_SPACE, 1);
+    pressKey(list, VK_SPACE);
     ok &= expect(!state.results.item(0).checked && state.results.selection().count == 4, "空格取消勾选当前副本");
     RECT cell{};
     ListView_GetSubItemRect(list, 0, 1, LVIR_BOUNDS, &cell);
@@ -287,7 +294,7 @@ static bool previewScenario(HWND window, DlgData& state) {
     SendMessageW(window, WM_COMMAND, IDC_CHECK_ALL, 0);
     ok &= expect(state.results.selection().count == 0 && !IsWindowEnabled(GetDlgItem(window, IDC_DELETE_BTN)),
                  "取消全选后禁止清理");
-    ctrlKey(list, 'A');
+    pressKey(list, 'A', true);
     ok &= expect(state.results.selection().count == 5 && state.results.kept(1), "Ctrl+A 恢复勾选并继续保护指定保留文件");
     focusRow(list, 4);
     ok &= expect(waitForPreview(state) && state.preview.message.find(L"不支持") != std::wstring::npos,
@@ -385,7 +392,7 @@ int main() {
     root = fs::current_path() / (L"界面测试-" + std::to_wstring(GetCurrentProcessId()));
     if (!fs::create_directory(root)) return 2;
     ok &= checkPopup(window, IDC_HELP_BTN, {L"键盘快捷键", L"ui-help.png"}, [&] {
-        SendDlgItemMessageW(window, IDC_BROWSE_BTN, WM_KEYDOWN, VK_F1, 1);
+        pressKey(GetDlgItem(window, IDC_BROWSE_BTN), VK_F1);
     });
     ok &= checkPopup(window, WM_DROPFILES, {L"无法开始扫描", L"ui-message.png"}, [&] {
         dropFolder(window, root / L"不存在");
@@ -418,7 +425,7 @@ int main() {
         ok &= snapshot(window, height == 750 ? L"ui-compact.png" : L"ui-regular.png");
     }
     state->options.kind = FileKind::Picture;
-    SendMessageW(GetDlgItem(window, IDC_BROWSE_BTN), WM_KEYDOWN, VK_F5, 1);
+    pressKey(GetDlgItem(window, IDC_BROWSE_BTN), VK_F5);
     ok &= expect(waitForScan(*state) && state->results.scan().totalFiles == 0 && !state->hasGroups() &&
                  !shown(window, IDC_LIST) && !shown(window, IDC_DELETE_BTN), "F5 重新扫描应用类型过滤，并清除旧的可清理状态");
     ok &= snapshot(window, L"ui-empty.png");

@@ -1,5 +1,8 @@
 #include "dialog.h"
+#include <dwmapi.h>
 #include <windowsx.h>
+
+#pragma comment(lib, "dwmapi.lib")
 
 int mainTitleBarHeight(int height) {
     return height < 570 ? 48 : height < 640 ? 52 : height < 720 ? 56 : 64;
@@ -11,10 +14,10 @@ namespace {
 struct TitleBar {
     HWND window;
     bool main;
+    RECT client{};
     int width, height, left, logo, buttons, buttonWidth;
 
     explicit TitleBar(HWND hwnd) : window(hwnd), main((GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_MAXIMIZEBOX) != 0) {
-        RECT client{};
         GetClientRect(hwnd, &client);
         width = client.right;
         height = px(main ? mainTitleBarHeight(MulDiv(client.bottom, 96, GetDpiForWindow(hwnd))) : popupTitleBarHeight);
@@ -48,8 +51,6 @@ struct TitleBar {
     }
 
     LRESULT hitTest(POINT pt) const {
-        RECT client{};
-        GetClientRect(window, &client);
         if (!PtInRect(&client, pt)) return HTNOWHERE;
         if (main && IsZoomed(window)) {
             // 最大化时按钮热区延伸到屏幕上沿和右上角。
@@ -89,12 +90,13 @@ int buttonId(WPARAM hit) {
 }
 
 // 保持原控件焦点，按下后移出按钮再松开时取消操作。
-struct CaptionButtons {
+struct FrameState {
     HWND hot = nullptr;
     HWND pressed = nullptr;
     HFONT font = nullptr;
+    bool roundCorners = false;
 
-    ~CaptionButtons() { DeleteObject(font); }
+    ~FrameState() { DeleteObject(font); }
 
     void updateFont(HWND window) {
         DeleteObject(font);
@@ -129,7 +131,7 @@ struct CaptionButtons {
 };
 
 LRESULT CALLBACK titleProc(HWND window, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR data) {
-    auto& buttons = *reinterpret_cast<CaptionButtons*>(data);
+    auto& buttons = *reinterpret_cast<FrameState*>(data);
     switch (msg) {
     case WM_NCCALCSIZE:
         // 最大化时系统会把调整大小的边框放到工作区以外，客户区需排除这部分。
@@ -147,6 +149,9 @@ LRESULT CALLBACK titleProc(HWND window, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR
     }
     case WM_SIZE:
         if (wp != SIZE_MINIMIZED) TitleBar(window).layout();
+        break;
+    case WM_ACTIVATE:
+        InvalidateRect(window, nullptr, FALSE);
         break;
     case WM_DPICHANGED: {
         buttons.updateFont(window);
@@ -223,18 +228,24 @@ LRESULT CALLBACK titleProc(HWND window, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR
 } // 匿名命名空间
 
 void initTitleBar(HWND window) {
-    auto* buttons = new CaptionButtons();
+    auto* buttons = new FrameState();
     buttons->updateFont(window);
     if (!SetWindowSubclass(window, titleProc, 1, reinterpret_cast<DWORD_PTR>(buttons))) {
         delete buttons;
         return;
     }
+    // 让系统裁切圆角，关闭原生描边以免叠线。不支持圆角的系统沿用直角边框。
+    const DWM_WINDOW_CORNER_PREFERENCE corners = DWMWCP_ROUND;
+    buttons->roundCorners = SUCCEEDED(DwmSetWindowAttribute(window, DWMWA_WINDOW_CORNER_PREFERENCE,
+                                                           &corners, sizeof(corners)));
+    const COLORREF none = DWMWA_COLOR_NONE;
+    DwmSetWindowAttribute(window, DWMWA_BORDER_COLOR, &none, sizeof(none));
     SetWindowPos(window, nullptr, 0, 0, 0, 0,
                  SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
     TitleBar(window).layout();
 }
 
-void paintTitleBar(HWND window, HDC dc, HFONT titleFont) {
+void paintWindowFrame(HWND window, HDC dc, HFONT titleFont) {
     const TitleBar bar(window);
     ui::fill(dc, {0, 0, bar.width, bar.height}, ui::surface);
     ui::fill(dc, {0, bar.height, bar.width, bar.height + 1}, ui::line);
@@ -247,5 +258,11 @@ void paintTitleBar(HWND window, HDC dc, HFONT titleFont) {
     if (bar.main) {
         for (int x : {bar.toolsEnd() - bar.px(198), bar.buttons - bar.px(15)})
             ui::fill(dc, {x, bar.height / 2 - bar.px(10), x + 1, bar.height / 2 + bar.px(10)}, ui::line);
+    }
+    if (!IsZoomed(window)) {
+        DWORD_PTR data = 0;
+        const bool rounded = GetWindowSubclass(window, titleProc, 1, &data) &&
+                             reinterpret_cast<FrameState*>(data)->roundCorners;
+        ui::drawWindowBorder(dc, bar.client, GetDpiForWindow(window), GetActiveWindow() == window, rounded);
     }
 }
