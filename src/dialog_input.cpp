@@ -1,4 +1,5 @@
 #include "dialog.h"
+#include "dialog_popup.h"
 #include <ole2.h>
 #include <shellapi.h>
 #include <new>
@@ -136,7 +137,7 @@ void processDrop(HWND hDlg, DlgData& d, HDROP drop) {
             return;
         }
     }
-    MessageBoxW(hDlg, L"请一次拖入一个可访问的文件夹。", L"无法开始扫描", MB_OK | MB_ICONINFORMATION);
+    showPopup(hDlg, {PopupKind::Information, L"无法开始扫描", L"请一次拖入一个可访问的文件夹。"});
 }
 
 void initInput(HWND hDlg, DlgData& d) {

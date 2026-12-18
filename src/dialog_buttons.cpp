@@ -3,8 +3,17 @@
 
 namespace {
 
-// 保留系统按钮的键盘、焦点和捕获行为，只补充悬停反馈。
+// 普通按钮保留系统的焦点和鼠标捕获行为，标题栏的命中测试由父窗口处理。
 LRESULT CALLBACK buttonFeedback(HWND button, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR hot) {
+    if (msg == WM_NCHITTEST) {
+        const int control = GetDlgCtrlID(button);
+        if (control == IDC_TITLE_MINIMIZE || control == IDC_TITLE_MAXIMIZE || control == IDC_TITLE_CLOSE)
+            return HTTRANSPARENT;
+    }
+    // 自绘按钮默认只报告 DLGC_BUTTON。按 Tab 明确选中弹框操作后，回车应激活该按钮。
+    if (msg == WM_GETDLGCODE && GetFocus() == button &&
+        (GetDlgCtrlID(button) == IDC_POPUP_TOGGLE || GetDlgCtrlID(button) == IDC_POPUP_CONFIRM))
+        return DefSubclassProc(button, msg, wp, lp) | DLGC_DEFPUSHBUTTON;
     if (msg == WM_SETCURSOR && IsWindowEnabled(button)) {
         SetCursor(LoadCursorW(nullptr, IDC_HAND));
         return TRUE;
@@ -141,9 +150,13 @@ void initButtonFeedback(HWND hDlg) {
     }
 }
 
-void drawButton(const DRAWITEMSTRUCT& item, DlgData& d) {
+bool isButtonHot(HWND button) {
     DWORD_PTR hot = 0;
-    GetWindowSubclass(item.hwndItem, buttonFeedback, 1, &hot);
+    return GetWindowSubclass(button, buttonFeedback, 1, &hot) && hot != 0;
+}
+
+void drawButton(const DRAWITEMSTRUCT& item, DlgData& d) {
+    const bool hot = isButtonHot(item.hwndItem);
     const bool disabled = (item.itemState & ODS_DISABLED) != 0;
     const bool pressed = (item.itemState & ODS_SELECTED) != 0;
     const int id = item.CtlID;
@@ -154,11 +167,11 @@ void drawButton(const DRAWITEMSTRUCT& item, DlgData& d) {
     if (id == IDC_INSTALL_BTN || id == IDC_UNINSTALL_BTN) {
         RECT track = item.rcItem;
         InflateRect(&track, -scaled(item.hwndItem, 1), -scaled(item.hwndItem, 5));
-        ui::drawSwitch(item.hDC, track, id == IDC_UNINSTALL_BTN, disabled, hot != 0);
+        ui::drawSwitch(item.hDC, track, id == IDC_UNINSTALL_BTN, disabled, hot);
     } else if (id == IDC_SCOPE_BTN || id == IDC_TYPE_BTN || id == IDC_MINIMUM_BTN) {
-        drawOption(item, d, text, hot != 0, pressed);
+        drawOption(item, d, text, hot, pressed);
     } else {
-        drawAction(item, d, text, hot != 0, pressed, disabled);
+        drawAction(item, d, text, hot, pressed, disabled);
     }
     if ((item.itemState & ODS_FOCUS) && !(item.itemState & ODS_NOFOCUSRECT)) {
         RECT focus = item.rcItem;

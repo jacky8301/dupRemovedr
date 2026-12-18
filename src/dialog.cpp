@@ -55,6 +55,7 @@ static INT_PTR initializeDialog(HWND hDlg) {
     if (hIconSmall)
         SendMessageW(hDlg, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(hIconSmall));
 
+    initTitleBar(hDlg);
     HWND hList = GetDlgItem(hDlg, IDC_LIST);
     initListView(hList);
     SendDlgItemMessageW(hDlg, IDC_SEARCH_EDIT, EM_SETCUEBANNER, TRUE,

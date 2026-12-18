@@ -47,6 +47,9 @@ add_library(dupRemoverApp STATIC
     src/result_list.h
     src/dialog_style.h
     src/dialog.cpp
+    src/dialog_title.cpp
+    src/dialog_popup.cpp
+    src/dialog_popup.h
     src/dialog_art.cpp
     src/dialog_buttons.cpp
     src/dialog_input.cpp

@@ -1,4 +1,5 @@
 #include "dialog.h"
+#include "dialog_popup.h"
 #include <algorithm>
 #include <filesystem>
 #include <shlobj.h>
@@ -152,7 +153,7 @@ void revealSelectedFile(HWND hDlg, DlgData& d) {
     HRESULT hr = SHParseDisplayName(d.previewPath.c_str(), nullptr, &item, 0, nullptr);
     if (SUCCEEDED(hr)) hr = SHOpenFolderAndSelectItems(item, 0, nullptr, 0);
     CoTaskMemFree(item);
-    if (FAILED(hr)) MessageBoxW(hDlg, L"无法定位文件，文件可能已移动或删除。", L"定位文件", MB_OK | MB_ICONINFORMATION);
+    if (FAILED(hr)) showPopup(hDlg, {PopupKind::Information, L"定位文件", L"无法定位文件，文件可能已移动或删除。"});
 }
 
 void copySelectedPath(HWND hDlg, DlgData& d) {
@@ -176,5 +177,5 @@ void copySelectedPath(HWND hDlg, DlgData& d) {
         }
         GlobalFree(memory);
     }
-    MessageBoxW(hDlg, L"无法写入剪贴板，请稍后重试。", L"复制路径", MB_OK | MB_ICONINFORMATION);
+    showPopup(hDlg, {PopupKind::Information, L"复制路径", L"无法写入剪贴板，请稍后重试。"});
 }

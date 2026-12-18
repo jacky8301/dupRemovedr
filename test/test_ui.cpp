@@ -17,15 +17,49 @@ static bool shown(HWND window, int id) {
     return (GetWindowLongPtrW(GetDlgItem(window, id), GWL_STYLE) & WS_VISIBLE) != 0;
 }
 
+static POINT controlCenter(HWND window, int id) {
+    RECT r{};
+    GetWindowRect(GetDlgItem(window, id), &r);
+    return {(r.left + r.right) / 2, (r.top + r.bottom) / 2};
+}
+
+static LRESULT hitTest(HWND window, POINT pt) {
+    return SendMessageW(window, WM_NCHITTEST, 0, MAKELPARAM(pt.x, pt.y));
+}
+
+static bool checkTitleBar(HWND window) {
+    RECT outer{};
+    GetWindowRect(window, &outer);
+    POINT origin{};
+    ClientToScreen(window, &origin);
+    const POINT close = controlCenter(window, IDC_TITLE_CLOSE);
+    const POINT drag{origin.x + scaled(window, 240), close.y};
+    bool ok = expect(origin.y == outer.top && hitTest(window, drag) == HTCAPTION &&
+                     hitTest(window, {outer.left + 1, outer.top + 1}) == HTTOPLEFT &&
+                     hitTest(window, {outer.right - 1, outer.bottom - 1}) == HTBOTTOMRIGHT,
+                     "主窗口只显示自定义标题栏，保留拖动和边角缩放");
+    ok &= expect(hitTest(window, controlCenter(window, IDC_TITLE_MINIMIZE)) == HTMINBUTTON &&
+                 hitTest(window, controlCenter(window, IDC_TITLE_MAXIMIZE)) == HTMAXBUTTON &&
+                 hitTest(window, close) == HTCLOSE &&
+                 hitTest(GetDlgItem(window, IDC_TITLE_CLOSE), close) == HTTRANSPARENT &&
+                 hitTest(window, controlCenter(window, IDC_HELP_BTN)) == HTCLIENT &&
+                 hitTest(window, controlCenter(window, IDC_INSTALL_BTN)) == HTCLIENT,
+                 "系统按钮、快捷键和右键菜单开关各自响应点击");
+    SendMessageW(window, WM_NCLBUTTONDOWN, HTCLOSE, MAKELPARAM(close.x, close.y));
+    SendMessageW(window, WM_LBUTTONUP, 0, MAKELPARAM(drag.x - origin.x, drag.y - origin.y));
+    const auto* state = reinterpret_cast<DlgData*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+    return expect(GetCapture() != window && state && !state->closeAfterWork,
+                  "按下关闭按钮后移出再释放不会退出") && ok;
+}
+
 static bool snapshot(HWND window, const wchar_t* filename) {
-    auto* state = reinterpret_cast<DlgData*>(GetWindowLongPtrW(window, GWLP_USERDATA));
     RECT client{};
     GetClientRect(window, &client);
     HDC screen = GetDC(window);
     HDC memory = CreateCompatibleDC(screen);
     HBITMAP bitmap = CreateCompatibleBitmap(screen, client.right, client.bottom);
     HGDIOBJ old = SelectObject(memory, bitmap);
-    paintDialog(window, *state, memory);
+    SendMessageW(window, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(memory), PRF_CLIENT);
     bool fits = true;
     std::vector<RECT> occupied;
     for (HWND child = GetWindow(window, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
@@ -61,6 +95,69 @@ static bool snapshot(HWND window, const wchar_t* filename) {
     ReleaseDC(window, screen);
     if (!fits || !saved) std::printf("截图或布局失败 %ls\n", filename);
     return fits && saved;
+}
+
+struct PopupCheck {
+    const wchar_t* title;
+    const wchar_t* screenshot;
+    bool visited = false;
+    bool ok = false;
+};
+
+// 由模态消息循环提供弹框句柄，只操作本测试窗口拥有的对话框。
+static LRESULT CALLBACK inspectPopup(HWND owner, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR data) {
+    if (msg != WM_ENTERIDLE || wp != MSGF_DIALOGBOX)
+        return DefSubclassProc(owner, msg, wp, lp);
+    HWND popup = reinterpret_cast<HWND>(lp);
+    if (GetWindow(popup, GW_OWNER) != owner || GetWindowThreadProcessId(popup, nullptr) != GetCurrentThreadId())
+        return DefSubclassProc(owner, msg, wp, lp);
+    auto& check = *reinterpret_cast<PopupCheck*>(data);
+    if (check.visited) {
+        // 关闭按钮失效时仍要退出模态循环，避免测试卡住。
+        check.ok = false;
+        EndDialog(popup, IDCANCEL);
+        return 0;
+    }
+    check.visited = true;
+    wchar_t title[64]{};
+    GetWindowTextW(popup, title, static_cast<int>(std::size(title)));
+    check.ok = expect(!IsWindowEnabled(owner) && wcscmp(title, check.title) == 0 && shown(popup, IDC_TITLE_CLOSE),
+                      "弹框标题正确，显示自定义关闭按钮并禁用主窗口");
+    RECT close{};
+    GetWindowRect(GetDlgItem(popup, IDC_TITLE_CLOSE), &close);
+    const auto drag = MAKELPARAM(close.left - scaled(popup, 24), (close.top + close.bottom) / 2);
+    check.ok &= expect(SendMessageW(popup, WM_NCHITTEST, 0, drag) == HTCAPTION, "弹框标题栏空白处可拖动");
+    check.ok &= snapshot(popup, check.screenshot);
+    if (id == IDC_DELETE_BTN) {
+        check.ok &= expect(GetFocus() == GetDlgItem(popup, IDCANCEL) &&
+                           LOWORD(SendMessageW(popup, DM_GETDEFID, 0, 0)) == IDCANCEL &&
+                           shown(popup, IDC_POPUP_CONFIRM) && !shown(popup, IDC_POPUP_PATHS),
+                           "清理确认默认聚焦取消且收起路径");
+        HWND toggle = GetDlgItem(popup, IDC_POPUP_TOGGLE);
+        SetFocus(toggle);
+        MSG enter{toggle, WM_KEYDOWN, VK_RETURN, 1};
+        IsDialogMessageW(popup, &enter);
+        check.ok &= expect(shown(popup, IDC_POPUP_PATHS) && GetWindowTextLengthW(GetDlgItem(popup, IDC_POPUP_PATHS)) > 0,
+                           "聚焦展开按钮后按回车查看待清理路径");
+        check.ok &= snapshot(popup, L"ui-confirm-expanded.png");
+        SendDlgItemMessageW(popup, IDC_POPUP_TOGGLE, BM_CLICK, 0, 0);
+        check.ok &= expect(!shown(popup, IDC_POPUP_PATHS), "再次收起待清理路径");
+    }
+    POINT point = controlCenter(popup, IDC_TITLE_CLOSE);
+    check.ok &= expect(hitTest(popup, point) == HTCLOSE, "弹框关闭按钮命中正确");
+    SendMessageW(popup, WM_NCLBUTTONDOWN, HTCLOSE, MAKELPARAM(point.x, point.y));
+    ScreenToClient(popup, &point);
+    SendMessageW(popup, WM_LBUTTONUP, 0, MAKELPARAM(point.x, point.y));
+    PostMessageW(popup, WM_NULL, 0, 0);
+    return 0;
+}
+
+template<class Trigger>
+static bool checkPopup(HWND window, UINT id, PopupCheck check, Trigger trigger) {
+    if (!SetWindowSubclass(window, inspectPopup, id, reinterpret_cast<DWORD_PTR>(&check))) return false;
+    trigger();
+    RemoveWindowSubclass(window, inspectPopup, id);
+    return expect(check.ok && IsWindowEnabled(window), "标题栏关闭弹框后恢复主窗口");
 }
 
 static bool waitForPreview(DlgData& state) {
@@ -131,6 +228,12 @@ static bool previewScenario(HWND window, DlgData& state) {
                      !state.preview.modified.empty() && state.previewId == 0, "自动选择第一份并显示图片和修改时间");
     ok &= IsWindowEnabled(GetDlgItem(window, IDC_REVEAL_BTN)) != FALSE;
     ok &= snapshot(window, L"ui-preview.png");
+    // 只用上述虚构副本验证清理确认，不操作扫描得到的真实样本。
+    ok &= checkPopup(window, IDC_DELETE_BTN, {L"确认清理", L"ui-confirm.png"}, [&] {
+        SendMessageW(window, WM_COMMAND, IDC_DELETE_BTN, 0);
+    });
+    ok &= expect(!state.cleaning && !state.cleanupTotal && state.results.selection().count == 5,
+                 "关闭确认框不启动清理且保留全部勾选");
     clickHeader(list, 4);
     ok &= expect(state.results.order() == GroupOrder::Size && state.results.idAt(0) == 7 &&
                  state.previewId == 7 && state.results.selection().count == 5, "点击大小表头将最大文件组排在前面");
@@ -274,12 +377,19 @@ int main() {
                  !shown(window, IDC_SEARCH_EDIT) && !shown(window, IDC_LIST) && !shown(window, IDC_DELETE_BTN),
                  "初始界面只显示扫描入口、选项和全局设置");
     resize(780, 490);
+    ok &= checkTitleBar(window);
     ok &= snapshot(window, L"ui-ready-small.png");
     resize(840, 620);
     ok &= snapshot(window, L"ui-ready-minimum.png");
     resize(1160, 830);
     root = fs::current_path() / (L"界面测试-" + std::to_wstring(GetCurrentProcessId()));
     if (!fs::create_directory(root)) return 2;
+    ok &= checkPopup(window, IDC_HELP_BTN, {L"键盘快捷键", L"ui-help.png"}, [&] {
+        SendDlgItemMessageW(window, IDC_BROWSE_BTN, WM_KEYDOWN, VK_F1, 1);
+    });
+    ok &= checkPopup(window, WM_DROPFILES, {L"无法开始扫描", L"ui-message.png"}, [&] {
+        dropFolder(window, root / L"不存在");
+    });
     // 只创建属于本次测试的少量文件，无需准备性能基准数据。
     std::vector<fs::path> files;
     for (int i = 0; i < 80; ++i) {

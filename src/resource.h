@@ -14,7 +14,6 @@
 #define IDC_BROWSE_BTN      109
 #define IDC_SCAN_BTN        111
 #define IDC_MENU_STATUS     112
-#define IDC_TITLE           113
 #define IDC_HELP_BTN        114
 #define IDC_FILES_LABEL     115
 #define IDC_FILES_VALUE     116
@@ -49,3 +48,13 @@
 #define IDC_GROUPS_VALUE    145
 #define IDC_TOGGLE_FILE     146
 #define IDC_SEARCH_FOCUS    147
+#define IDC_TITLE_MINIMIZE  148
+#define IDC_TITLE_MAXIMIZE  149
+#define IDC_TITLE_CLOSE     150
+
+#define IDD_POPUP_DLG       200
+#define IDC_POPUP_HEADING   201
+#define IDC_POPUP_BODY      202
+#define IDC_POPUP_TOGGLE    203
+#define IDC_POPUP_PATHS     204
+#define IDC_POPUP_CONFIRM   205

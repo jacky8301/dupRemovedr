@@ -220,7 +220,7 @@ static INT_PTR CALLBACK closeTestProc(HWND window, UINT msg, WPARAM wp, LPARAM l
         auto* state = reinterpret_cast<DlgData*>(GetWindowLongPtrW(window, GWLP_USERDATA));
         seed(window, *state, 300);
         startCleanup(window, *state);
-        requestClose(window, state);
+        SendDlgItemMessageW(window, IDC_TITLE_CLOSE, BM_CLICK, 0, 0);
     }
     return handled;
 }
@@ -393,10 +393,14 @@ int main() {
                                            nullptr, closeTestProc, 0);
     ok &= expect(closeResult == 0 && calls <= 1, "Closing cancels cleanup and joins the worker before destruction");
     CloseHandle(recycleGate);
-    // 仅删除本测试创建的两个固定文件及独立目录。
+    // 批量测试可能留下未及时移除的空暂存目录。只重试本次样本下的空目录，不递归删除。
     std::filesystem::remove(fixtureRoot / L"kept.bin");
     std::filesystem::remove(fixtureRoot / L"duplicate.bin");
-    std::filesystem::remove(fixtureRoot);
+    for (const auto& entry : std::filesystem::directory_iterator(fixtureRoot)) {
+        if (entry.path().filename().native().find(L".dupRemover-staging-") == 0)
+            RemoveDirectoryW(entry.path().c_str());
+    }
+    ok &= expect(RemoveDirectoryW(fixtureRoot.c_str()) != FALSE, "测试样本目录已清空");
     CoUninitialize();
     return ok ? 0 : 1;
 }

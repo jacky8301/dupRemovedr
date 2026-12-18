@@ -1,4 +1,5 @@
 #include "dialog.h"
+#include "dialog_popup.h"
 #include "context_menu.h"
 
 namespace {
@@ -61,7 +62,7 @@ void showOptions(HWND hDlg, DlgData& d, int id) {
 }
 
 void showHelp(HWND hDlg) {
-    TaskDialog(hDlg, nullptr, L"重复文件清理", L"键盘快捷键",
+    showPopup(hDlg, {PopupKind::Shortcuts, L"键盘快捷键",
         L"Ctrl + O\t选择文件夹\n"
         L"F5\t重新扫描\n"
         L"Ctrl + F\t搜索文件名\n"
@@ -71,9 +72,8 @@ void showHelp(HWND hDlg) {
         L"Ctrl + K\t将当前文件设为本组保留文件\n"
         L"Ctrl + C\t复制当前文件的完整路径\n"
         L"Esc\t停止任务、清空搜索或关闭窗口\n"
-        L"F1\t查看快捷键\n\n"
-        L"在搜索框中，Ctrl + A 和 Ctrl + C 用于编辑文字。",
-        TDCBF_CLOSE_BUTTON, nullptr, nullptr);
+        L"F1\t查看快捷键\n"
+        L"在搜索框中，Ctrl + A 和 Ctrl + C 用于编辑文字。"});
 }
 
 void confirmCleanup(HWND hDlg, DlgData& d) {
@@ -92,28 +92,13 @@ void confirmCleanup(HWND hDlg, DlgData& d) {
     for (int row = 0; row < d.results.rows() && shown < 5; ++row) {
         const int id = d.results.idAt(row);
         if (!d.results.item(id).checked || !d.results.eligible(id)) continue;
-        if (shown++) paths += L"\n";
+        if (shown++) paths += L"\r\n";
         paths += d.results.path(id);
     }
     if (selected.count > shown)
-        paths += L"\n另有 " + std::to_wstring(selected.count - shown) + L" 项，请返回列表查看完整选择。";
-    const TASKDIALOG_BUTTON buttons[] = {{IDOK, L"移入回收站"}, {IDCANCEL, L"取消"}};
-    TASKDIALOGCONFIG config{};
-    config.cbSize = sizeof(config);
-    config.hwndParent = hDlg;
-    config.dwFlags = TDF_POSITION_RELATIVE_TO_WINDOW | TDF_ALLOW_DIALOG_CANCELLATION;
-    config.pszWindowTitle = L"确认清理";
-    config.pszMainIcon = TD_WARNING_ICON;
-    config.pszMainInstruction = title.c_str();
-    config.pszContent = content.c_str();
-    config.pszExpandedInformation = paths.c_str();
-    config.pszCollapsedControlText = selected.count > shown ? L"查看前 5 个待清理路径" : L"查看待清理路径";
-    config.pszExpandedControlText = L"收起路径";
-    config.cButtons = static_cast<UINT>(std::size(buttons));
-    config.pButtons = buttons;
-    config.nDefaultButton = IDCANCEL;
-    int response = IDCANCEL;
-    if (SUCCEEDED(TaskDialogIndirect(&config, &response, nullptr, nullptr)) && response == IDOK)
+        paths += L"\r\n另有 " + std::to_wstring(selected.count - shown) + L" 项，请返回列表查看完整选择。";
+    if (showPopup(hDlg, {PopupKind::Cleanup, L"确认清理", content.c_str(), title.c_str(),
+                         paths.c_str(), selected.count > shown ? L"查看前 5 个待清理路径" : L"查看待清理路径"}))
         startCleanup(hDlg, d);
 }
 
@@ -124,8 +109,8 @@ void changeContextMenu(HWND hDlg, bool install) {
     if (success)
         SetFocus(GetDlgItem(hDlg, install ? IDC_UNINSTALL_BTN : IDC_INSTALL_BTN));
     else
-        MessageBoxW(hDlg, error.c_str(), install ? L"添加右键菜单失败" : L"移除右键菜单失败",
-                    MB_OK | (install ? MB_ICONERROR : MB_ICONWARNING));
+        showPopup(hDlg, {install ? PopupKind::Error : PopupKind::Warning,
+                         install ? L"添加右键菜单失败" : L"移除右键菜单失败", error.c_str()});
 }
 
 } // 匿名命名空间

@@ -110,9 +110,15 @@ struct DlgData {
 
 // 界面模块的内部协作接口，状态仍由对话框统一持有。
 int scaled(HWND window, int value);
+HFONT makeUiFont(HWND window, int size, int weight, const wchar_t* face = L"Microsoft YaHei UI");
+inline constexpr int popupTitleBarHeight = 48;
+int mainTitleBarHeight(int height);
+void initTitleBar(HWND window);
+void paintTitleBar(HWND window, HDC dc, HFONT titleFont);
 std::wstring fmtSize(uint64_t bytes);
 void updateFonts(HWND hDlg, DlgData& d);
 void initButtonFeedback(HWND hDlg);
+bool isButtonHot(HWND button);
 void initInput(HWND hDlg, DlgData& d);
 void releaseInput(HWND hDlg, DlgData& d);
 void processDrop(HWND hDlg, DlgData& d, HDROP drop);

@@ -6,27 +6,27 @@ int scaled(HWND window, int value) {
     return MulDiv(value, static_cast<int>(GetDpiForWindow(window)), 96);
 }
 
+HFONT makeUiFont(HWND window, int size, int weight, const wchar_t* face) {
+    return CreateFontW(-scaled(window, size), 0, 0, 0, weight, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+        DEFAULT_PITCH, face);
+}
+
 void updateFonts(HWND hDlg, DlgData& d) {
-    const auto makeFont = [hDlg](int size, int weight, const wchar_t* face = L"Microsoft YaHei UI") {
-        return CreateFontW(-scaled(hDlg, size), 0, 0, 0, weight, FALSE, FALSE, FALSE,
-            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-            DEFAULT_PITCH, face);
-    };
     HFONT previous[] = {d.bodyFont, d.titleFont, d.numberFont, d.headingFont, d.captionFont,
                         d.iconFont, d.smallIconFont, d.largeIconFont, d.heroFont};
-    d.bodyFont = makeFont(14, FW_NORMAL);
-    d.titleFont = makeFont(20, FW_BOLD);
-    d.heroFont = makeFont(26, FW_BOLD);
-    d.numberFont = makeFont(24, FW_SEMIBOLD, L"Segoe UI");
-    d.headingFont = makeFont(16, FW_BOLD);
-    d.captionFont = makeFont(13, FW_NORMAL);
-    d.smallIconFont = makeFont(15, FW_NORMAL, L"Segoe MDL2 Assets");
-    d.iconFont = makeFont(21, FW_NORMAL, L"Segoe MDL2 Assets");
-    d.largeIconFont = makeFont(36, FW_NORMAL, L"Segoe MDL2 Assets");
+    d.bodyFont = makeUiFont(hDlg, 14, FW_NORMAL);
+    d.titleFont = makeUiFont(hDlg, 20, FW_BOLD);
+    d.heroFont = makeUiFont(hDlg, 26, FW_BOLD);
+    d.numberFont = makeUiFont(hDlg, 24, FW_SEMIBOLD, L"Segoe UI");
+    d.headingFont = makeUiFont(hDlg, 16, FW_BOLD);
+    d.captionFont = makeUiFont(hDlg, 13, FW_NORMAL);
+    d.smallIconFont = makeUiFont(hDlg, 15, FW_NORMAL, L"Segoe MDL2 Assets");
+    d.iconFont = makeUiFont(hDlg, 21, FW_NORMAL, L"Segoe MDL2 Assets");
+    d.largeIconFont = makeUiFont(hDlg, 36, FW_NORMAL, L"Segoe MDL2 Assets");
     for (HWND child = GetWindow(hDlg, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
         HFONT font = d.bodyFont;
         switch (GetDlgCtrlID(child)) {
-        case IDC_TITLE: font = d.titleFont; break;
         case IDC_RESULTS_LABEL: case IDC_PREVIEW_TITLE: case IDC_PREVIEW_NAME: font = d.headingFont; break;
         case IDC_FILES_VALUE: case IDC_GROUPS_VALUE: case IDC_DUP_VALUE: case IDC_SPACE_VALUE:
             font = d.numberFont;
@@ -63,7 +63,7 @@ struct Layout {
         shortWindow = h < 570;
         x = w < 960 ? 16 : 24;
         right = w - x;
-        header = shortWindow ? 48 : tight ? 52 : compact ? 56 : 64;
+        header = mainTitleBarHeight(h);
         scan = header + (shortWindow ? 8 : compact ? 12 : 18);
         divider = scan + (shortWindow ? 60 : compact ? 66 : 76);
         results = divider + (shortWindow ? 48 : compact ? 78 : 96);
@@ -236,11 +236,6 @@ void layoutDialog(HWND hDlg) {
     const Layout l(hDlg);
     const bool home = d->folder.empty();
     const bool results = d->hasGroups();
-    l.place(IDC_TITLE, l.x + 47, 1, 156, l.header - 2);
-    l.place(IDC_HELP_BTN, l.right - 304, l.header / 2 - 17, 92, 34);
-    l.place(IDC_MENU_STATUS, l.right - 183, 1, 130, l.header - 2);
-    for (int id : {IDC_INSTALL_BTN, IDC_UNINSTALL_BTN})
-        l.place(id, l.right - 45, l.header / 2 - 17, 45, 34);
     for (int id : {IDC_SCOPE_BTN, IDC_TYPE_BTN, IDC_MINIMUM_BTN}) l.show(id, home);
     for (int id : {IDC_OPTIONS_BTN, IDC_SCAN_BTN, IDC_FILES_LABEL, IDC_GROUPS_LABEL, IDC_DUP_LABEL,
                    IDC_SPACE_LABEL, IDC_FILES_VALUE, IDC_GROUPS_VALUE, IDC_DUP_VALUE, IDC_SPACE_VALUE})
@@ -376,10 +371,7 @@ void paintDialog(HWND hDlg, DlgData& d, HDC printDC) {
     if (!buffer) dc = target;
     const Layout l(hDlg);
     FillRect(dc, &client, d.background);
-    ui::fill(dc, {0, 0, client.right, l.px(l.header)}, ui::surface);
-    ui::fill(dc, {0, l.px(l.header), client.right, l.px(l.header) + 1}, ui::line);
-    ui::drawLogo(dc, l.rect(l.x, l.header / 2 - 17, 34, 34));
-    ui::fill(dc, l.rect(l.right - 198, l.header / 2 - 10, 1, 20), ui::line);
+    paintTitleBar(hDlg, dc, d.titleFont);
     if (d.folder.empty()) drawWelcome(dc, l, d);
     else {
         drawScanPanel(dc, l, d);
