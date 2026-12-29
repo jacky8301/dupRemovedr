@@ -81,6 +81,51 @@ static bool testLargeView() {
     return expect(ok, "大量分组切换筛选后，勾选状态及可见行仍正确");
 }
 
+static bool testFilteredOrdering() {
+    ResultList list;
+    list.reset(sample());
+    list.search(L"图");
+    list.search(L"图片 2");
+    list.sortBy(GroupOrder::Name);
+    list.sortBy(GroupOrder::Name, true);
+    bool ok = expect(list.rows() == 3 && list.idAt(0) == 0 && list.groupNumber(0) == 1 && valid(list),
+                     "连续输入和反向排序保留整组，组号与未筛选时一致");
+    list.search(L"图片 2.X");
+    list.search(L"图片 2.XX");
+    ok &= expect(list.rows() == 0 && list.cleanupTargets().empty(), "在零匹配结果上继续输入不会恢复隐藏组");
+    list.search(L".JpG");
+    ok &= expect(list.rows() == 7 && list.idAt(0) == 0 && list.idAt(3) == 5 && valid(list),
+                 "替换查询词会重新检查隐藏组，英文扩展名大小写不敏感");
+    list.search(L"");
+    list.sortBy(GroupOrder::Space);
+    list.record(1, true, L"");
+    list.record(1, true, L"");
+    list.record(0, true, L"");
+    list.sortBy(GroupOrder::Space);
+    ok &= expect(list.idAt(0) == 3 && list.scan().totalDup == 5 && list.scan().wastedBytes == 160 &&
+                 valid(list), "回收后相同排序条件按新容量重排，重复结果和保留项不会重复扣减");
+    list.sortBy(GroupOrder::Path, true);
+    ok &= expect(list.idAt(0) == 5 && list.idAt(4) == 3 && list.idAt(6) == 0 && valid(list),
+                 "恢复路径逆序时不翻转组内文件");
+    list.reset(sample());
+    const auto tasks = list.tasks();
+    {
+        const auto targets = list.cleanupTargets();
+        list.keep(1);
+        list.search(L"说明");
+        const auto task = targets.front().snapshot();
+        ok &= expect(targets.size() == tasks.size() && task.path == tasks[0].path &&
+                     task.keptPath == tasks[0].keptPath && task.expectedHash == tasks[0].expectedHash &&
+                     task.expectedSize == tasks[0].expectedSize && task.row == tasks[0].row,
+                     "任务固定确认时的副本与保留编号，不会随可见行或勾选改变");
+    }
+    list.reset();
+    ok &= expect(!list.rows() && list.query().empty() && list.selection().count == 0 &&
+                 list.order() == GroupOrder::Path && !list.reversed() && tasks[0].path == L"D:\\B\\图片.JPG",
+                 "重置清除排序、筛选和勾选，独立任务快照仍然有效");
+    return ok;
+}
+
 int main() {
     ResultList list;
     list.reset(sample());
@@ -135,6 +180,7 @@ int main() {
         stable = valid(list);
     }
     ok &= expect(stable, "交错操作后勾选、保留、容量和实际任务一致");
+    ok &= testFilteredOrdering();
     ok &= testLargeView();
     return ok ? 0 : 1;
 }

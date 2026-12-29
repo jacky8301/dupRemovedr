@@ -1,4 +1,5 @@
 #include "../src/md5.h"
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 
@@ -24,6 +25,19 @@ int main() {
         bool ok = (r == t.expect);
         printf("%s: '%s'\n  got:      %s\n  expected: %s\n\n",
                ok ? "PASS" : "FAIL", t.in, r.c_str(), t.expect);
+        ok ? ++pass : ++fail;
+    }
+    // 从非对齐地址开始，以不同分块方式输入同一百万字节，覆盖补齐、跨块和重置。
+    const std::string payload(1000001, 'a');
+    MD5 streamed;
+    for (size_t step : {1, 55, 56, 63, 64, 65, 4095, 262144, 1000000}) {
+        streamed.reset();
+        streamed.update(nullptr, 0);
+        for (size_t offset = 1; offset < payload.size(); offset += step) {
+            streamed.update(payload.data() + offset, (std::min)(step, payload.size() - offset));
+        }
+        const bool ok = MD5::toHex(streamed.finalize()) == "7707d6ae4e027c70eea2a935c2296f21";
+        printf("%s: 分块长度 %zu\n", ok ? "PASS" : "FAIL", step);
         ok ? ++pass : ++fail;
     }
     printf("=== %d passed, %d failed ===\n", pass, fail);

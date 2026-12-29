@@ -311,6 +311,32 @@ static bool testLargeBatchAndWorkerFailure(HWND window, DlgData* state) {
     return ok;
 }
 
+static bool testFullQueueCancellation(HWND window, DlgData& state) {
+    constexpr auto limit = CleanupProgress::batchLimit;
+    seed(window, state, static_cast<int>(limit + 1));
+    // 模拟界面暂时不取结果。缺失的副本会快速失败，无须调用回收站。
+    std::filesystem::remove(fixtureRoot / L"duplicate.bin");
+    startCleanup(window, state);
+    const auto waitWithoutMessages = [&](bool finished) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (std::chrono::steady_clock::now() < deadline) {
+            {
+                std::lock_guard<std::mutex> lock(state.cleanup.mutex);
+                if (state.cleanup.finished == finished && state.cleanup.outcomes.size() == limit) return true;
+            }
+            Sleep(1);
+        }
+        return false;
+    };
+    bool ok = expect(waitWithoutMessages(false), "未消费的清理结果最多积压一个批次");
+    cancelCleanup(window, state);
+    ok &= expect(waitWithoutMessages(true), "取消能唤醒因队列已满而等待的工作线程");
+    ok &= expect(finish(state) && state.cleanupApplied == limit && state.cleanupFailed == limit &&
+                 state.cleanup.outcomes.empty() && calls == 0 && state.results.selection().count == limit + 1,
+                 "取消后排空已完成结果，失败和未处理副本仍可重试");
+    return ok;
+}
+
 static bool testFileProtection(HWND window, DlgData* state) {
     bool ok = true;
     seed(window, *state, 1);
@@ -383,6 +409,7 @@ int main() {
     ok &= testPartialFailuresAndRetry(window, state);
     ok &= testCancellation(window, state);
     ok &= testLargeBatchAndWorkerFailure(window, state);
+    ok &= testFullQueueCancellation(window, *state);
     ok &= testFileProtection(window, state);
     ok &= testScanFailure(window, state);
     if (state->worker.joinable()) { state->cancelled.store(true); state->worker.join(); }

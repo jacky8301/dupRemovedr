@@ -44,13 +44,13 @@ struct ScanResult {
     double   enumerateMilliseconds = 0; // 目录枚举的耗时
     double   sampleMilliseconds = 0;    // 采样及小文件完整读取的耗时
     double   hashMilliseconds = 0;      // 大文件完整校验的耗时
-    unsigned hashWorkers = 1;           // 本次完整校验实际使用的最大并发数
+    unsigned hashWorkers = 1;           // 采样与完整校验实际使用的最大并发数
 };
 
 /// 递归枚举目录，按大小与采样筛选，再用完整 MD5 确认重复文件。
 class DuplicateScanner {
 public:
-    /// 在调用 scan 的线程上依次报告进度：(已完成数、总数、文件路径)。
+    /// 在调用 scan 的线程上依次报告进度，参数为已完成数、总数、文件路径。
     using ProgressFn = std::function<void(int, int, const std::wstring&)>;
     // 枚举期间尚无文件总数，单独报告已发现的候选数和正在访问的目录。
     using DiscoveryFn = std::function<void(int, const std::wstring&)>;
@@ -62,15 +62,4 @@ public:
     ScanResult scan(const std::wstring& folder, ProgressFn onProgress = {},
                     CancelFn isCancelled = {}, unsigned maxHashWorkers = 0,
                     const ScanOptions& options = {}, DiscoveryFn onDiscovery = {});
-
-private:
-    std::vector<std::pair<std::wstring, uint64_t>>
-    enumerateFiles(const std::wstring& folder, CancelFn isCancelled, const ScanOptions& options,
-                   const DiscoveryFn& onDiscovery);
-
-    std::vector<DuplicateGroup> groupByHash(
-        const std::vector<std::pair<std::wstring, uint64_t>>& files,
-        ProgressFn onProgress,
-        CancelFn isCancelled,
-        ScanResult& stats, unsigned maxHashWorkers);
 };

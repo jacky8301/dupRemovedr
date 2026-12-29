@@ -114,6 +114,8 @@ void updatePreviewControls(HWND hDlg, DlgData& d) {
 }
 
 void selectPreview(HWND hDlg, DlgData& d, int row) {
+    if (d.closeAfterWork) return;
+    KillTimer(hDlg, PREVIEW_TIMER);
     const bool hadSelection = d.previewId >= 0;
     d.preview = {};
     d.previewId = d.results.idAt(row);
@@ -130,6 +132,10 @@ void selectPreview(HWND hDlg, DlgData& d, int row) {
     d.preview.message = d.previewId < 0 ? L"选择文件查看详情\n双击可在资源管理器中定位" :
         available ? L"正在加载预览…" : L"此副本已移入回收站\n可切换到同组的保留文件";
     d.previewRequest = d.previewLoader.select(available ? d.previewPath : L"");
+    if (available && (!d.previewRequest || !SetTimer(hDlg, PREVIEW_TIMER, 80, nullptr))) {
+        d.previewLoader.select(L"");
+        d.preview.message = L"预览暂不可用";
+    }
     if (hadSelection != (d.previewId >= 0)) layoutPreview(hDlg, d.previewId >= 0);
     updatePreviewControls(hDlg, d);
     SetDlgItemTextW(hDlg, IDC_PREVIEW_IMAGE, d.preview.message.c_str());
@@ -139,6 +145,7 @@ void selectPreview(HWND hDlg, DlgData& d, int row) {
 void refreshPreview(HWND hDlg, DlgData& d) {
     auto image = d.previewLoader.takeReady();
     if (!image || image->request != d.previewRequest || d.previewId < 0) return;
+    KillTimer(hDlg, PREVIEW_TIMER);
     d.preview = std::move(*image);
     if (!d.preview.pixels.empty()) SetDlgItemTextW(hDlg, IDC_PREVIEW_TITLE, L"图片预览");
     updatePreviewControls(hDlg, d);

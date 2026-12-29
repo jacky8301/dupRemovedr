@@ -32,6 +32,8 @@ int main() {
         auto* encoders = reinterpret_cast<Gdiplus::ImageCodecInfo*>(buffer.data());
         Gdiplus::GetImageEncoders(count, size, encoders);
         ImagePreview loader;
+        ok &= expect(loader.stopped() && loader.select(L"") && loader.stopped(),
+                     "空选择无需创建预览线程");
         const struct { const wchar_t* mime; const wchar_t* name; } formats[] = {
             {L"image/png", L"透明图片.PNG"}, {L"image/jpeg", L"photo.jpg"},
             {L"image/bmp", L"photo.bmp"}, {L"image/gif", L"photo.gif"}, {L"image/tiff", L"photo.tiff"}
@@ -83,6 +85,8 @@ int main() {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
         while (!loader.stopped() && std::chrono::steady_clock::now() < deadline) Sleep(1);
         ok &= expect(loader.stopped() && !loader.takeReady(), "Clearing selection and closing discard outstanding previews");
+        ok &= expect(loader.select(files.front().wstring()) == 0 && loader.stopped(),
+                     "停止后忽略迟到的预览请求，不能重新启动线程");
         // 仅删除本测试在唯一目录中创建的文件，同时检查解码器已释放文件句柄。
         for (const auto& path : files) ok &= expect(DeleteFileW(path.c_str()) != FALSE, "Decoder releases its source file");
     }

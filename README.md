@@ -23,7 +23,9 @@ dupRemover 是一款 Windows 桌面工具。它按文件内容查找重复项，
 - 点击「移入回收站」后可展开查看最多 5 个待清理路径。确认框默认取消。清理中可以停止，已经回收的副本不会自动还原。
 - **从回收站还原后，文件会回到原目录下的 `.dupRemover-staging-*` 子目录。** 请手动移回上一级目录。「清理失败」的副本可以重试。「已暂存」的文件请定位后手动恢复。
 
-程序使用文件大小、采样和完整 MD5 识别重复内容。清理前会重新校验保留文件及副本。读取失败或读取期间发生变化的文件不参与重复判定。有关校验范围、暂存和恢复限制，请参阅[清理与恢复](docs/清理安全性.md)。
+程序先排除大小唯一的文件。大小相同的文件中，不超过 12 KiB 的直接读取全文，较大的先在头部、中部和尾部各采样 4 KiB。只有完整 MD5 相同的文件才会列入重复组。对系统明确报告没有寻道惩罚的本地固定磁盘，较大批次最多使用 4 个读取线程，其他磁盘默认串行读取。
+
+清理前会重新锁定并校验保留文件及副本。读取失败或读取期间检测到变化的文件不参与重复判定。有关校验范围、暂存和恢复限制，请参阅[清理与恢复](docs/清理安全性.md)。
 
 ## 快捷键
 
@@ -49,3 +51,21 @@ ctest --test-dir build/review -C Release --output-on-failure
 ```
 
 生成程序位于 `bin\dupRemover.exe`。界面测试会在 `build/review` 和 `build/review/ui-96` 中生成不同缩放下的截图。测试使用独立样本，`cleanup_safety` 会把测试文件交给 Windows 真实回收站，并保留本次样本目录供检查。
+
+也可以运行 `build.bat` 直接构建程序和 `test` 下的三个控制台工具。脚本会使用已初始化的 x64 开发环境，或通过 Visual Studio Installer 自带的 `vswhere` 查找工具链。在终端运行 `.\build.bat --no-pause` 可以跳过结束时的按键等待。完整测试仍通过 CTest 运行。
+
+## 扫描性能基准
+
+基准程序单独构建。第一次运行时请指定一个尚不存在的目录，程序会创建约 241 MiB 的固定样本。复测时使用 `--scan` 只读扫描已有目录，不会重新写入样本。
+
+```powershell
+cmake --build build/review --config Release --target benchmark_scanner
+$bench = ".\build\review\Release\benchmark_scanner.exe"
+& $bench build/review/bench-data
+& $bench --scan build/review/bench-data 1
+& $bench --scan build/review/bench-data 4
+```
+
+末尾的线程数可设为 0 到 4。省略或填 0 时自动检测磁盘，1 表示串行，2 到 4 指定并发上限。每次运行扫描三轮，固定样本应得到 80 个文件、1 个重复组、7 个副本、40 个采样文件和 8 个全文校验文件。
+
+比较时应使用相同目录，先核对分组、副本和不可读文件数，再比较多轮 `milliseconds` 的中位数。`reads` 和 `read_bytes` 是每轮进程读取次数和字节数，包含缓存命中。`peak_kib` 是进程启动以来的峰值工作集。比较内存时请分别启动只读扫描进程，避免把生成样本时的内存计入结果。

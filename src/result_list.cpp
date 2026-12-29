@@ -1,22 +1,27 @@
 #include "result_list.h"
 #include <algorithm>
+#include <numeric>
 
 std::wstring_view fileName(std::wstring_view path) {
-    const auto slash = path.find_last_of(L"\\/");
-    return slash == std::wstring_view::npos ? path : path.substr(slash + 1);
+    size_t pos = path.size();
+    while (pos && path[pos - 1] != L'\\' && path[pos - 1] != L'/') --pos;
+    return path.substr(pos);
 }
 
 void ResultList::reset(ScanResult result) {
+    // 重新扫描时释放上一轮的大数组，避免后续只扫描少量文件仍长期占用内存。
+    *this = ResultList{};
     scan_ = std::move(result);
-    items_.clear();
-    groups_.clear();
-    orderIds_.clear();
-    query_.clear();
-    order_ = GroupOrder::Path;
-    reversed_ = false;
+    size_t total = 0;
+    for (const auto& group : scan_.groups) total += group.files.size();
+    items_.reserve(total);
+    visible_.reserve(total);
+    groups_.reserve(scan_.groups.size());
+    orderIds_.reserve(scan_.groups.size());
     for (int g = 0; g < static_cast<int>(scan_.groups.size()); ++g) {
         const int first = static_cast<int>(items_.size());
-        const int count = static_cast<int>(scan_.groups[g].files.size());
+        const auto& files = scan_.groups[g].files;
+        const int count = static_cast<int>(files.size());
         groups_.push_back({first, first, count - 1, g + 1});
         orderIds_.push_back(g);
         for (int f = 0; f < count; ++f)
@@ -46,20 +51,42 @@ const wchar_t* ResultList::label(int id) const {
     }
 }
 
+bool ResultList::matches(int g) const {
+    if (query_.empty()) return true;
+    for (const auto& path : scan_.groups[g].files) {
+        const auto value = fileName(path);
+        if (value.size() >= query_.size() &&
+            FindStringOrdinal(FIND_FROMSTART, value.data(), static_cast<int>(value.size()),
+                              query_.data(), static_cast<int>(query_.size()), TRUE) >= 0)
+            return true;
+    }
+    return false;
+}
+
 void ResultList::search(std::wstring query) {
+    if (query == query_) return;
+    // 在原搜索词尾部继续输入时，新结果必为当前结果的子集。
+    const bool narrow = !query_.empty() && query.compare(0, query_.size(), query_) == 0;
     query_ = std::move(query);
+    for (int g = 0; g < static_cast<int>(groups_.size()); ++g) {
+        if (!narrow || groups_[g].visible) groups_[g].visible = matches(g);
+    }
     rebuild();
 }
 
 void ResultList::sortBy(GroupOrder order, bool reverse) {
-    order_ = order;
-    reversed_ = reverse;
-    std::sort(orderIds_.begin(), orderIds_.end(), [&](int a, int b) {
+    // 只在实际按名称排序时计算一次组首文件名，避免比较器反复查找分隔符。
+    std::vector<std::wstring_view> names;
+    if (order == GroupOrder::Name && (order != order_ || orderDirty_)) {
+        names.reserve(scan_.groups.size());
+        for (const auto& group : scan_.groups) names.push_back(fileName(group.files.front()));
+    }
+    const auto less = [&](int a, int b) {
         if (reverse) std::swap(a, b);
         const auto& left = scan_.groups[a];
         const auto& right = scan_.groups[b];
         if (order == GroupOrder::Name) {
-            const auto x = fileName(left.files.front()), y = fileName(right.files.front());
+            const auto x = names[a], y = names[b];
             const int cmp = CompareStringOrdinal(x.data(), static_cast<int>(x.size()),
                                                 y.data(), static_cast<int>(y.size()), TRUE);
             if (cmp != CSTR_EQUAL) return cmp == CSTR_LESS_THAN;
@@ -73,7 +100,20 @@ void ResultList::sortBy(GroupOrder order, bool reverse) {
             return groups_[a].copies > groups_[b].copies;
         }
         return a < b;
-    });
+    };
+    if (order == order_ && !orderDirty_) {
+        if (reverse == reversed_) return;
+        std::reverse(orderIds_.begin(), orderIds_.end());
+    } else if (order == GroupOrder::Path) {
+        // 扫描结果已经按路径排序，组编号就是默认顺序。
+        std::iota(orderIds_.begin(), orderIds_.end(), 0);
+        if (reverse) std::reverse(orderIds_.begin(), orderIds_.end());
+    } else {
+        std::sort(orderIds_.begin(), orderIds_.end(), less);
+    }
+    order_ = order;
+    reversed_ = reverse;
+    orderDirty_ = false;
     rebuild();
 }
 
@@ -85,12 +125,8 @@ void ResultList::rebuild() {
     int number = 0;
     for (const int g : orderIds_) {
         groups_[g].number = ++number;
+        if (!groups_[g].visible) continue;
         const auto& group = scan_.groups[g];
-        if (!query_.empty() && std::none_of(group.files.begin(), group.files.end(), [&](const auto& path) {
-            const auto name = fileName(path);
-            return FindStringOrdinal(FIND_FROMSTART, name.data(), static_cast<int>(name.size()),
-                query_.data(), static_cast<int>(query_.size()), TRUE) >= 0;
-        })) continue;
         ++visibleGroups_;
         const int first = groups_[g].first;
         for (int i = first; i < first + static_cast<int>(group.files.size()); ++i) {
@@ -140,18 +176,25 @@ bool ResultList::keep(int id) {
     return true;
 }
 
+std::vector<CleanupTarget> ResultList::cleanupTargets() const & {
+    std::vector<CleanupTarget> targets;
+    targets.reserve(selection_.count);
+    for (const int id : visible_) {
+        if (!item(id).checked || !eligible(id)) continue;
+        targets.push_back({id, item(id).file, item(keeper(id)).file, group(id)});
+    }
+    return targets;
+}
+
 std::vector<CleanupTask> ResultList::tasks() const {
     std::vector<CleanupTask> tasks;
     tasks.reserve(selection_.count);
-    for (const int id : visible_) {
-        if (!item(id).checked || !eligible(id)) continue;
-        tasks.push_back({static_cast<size_t>(id), path(id), path(keeper(id)),
-                         group(id).md5, group(id).fileSize});
-    }
+    for (const auto& target : cleanupTargets()) tasks.push_back(target.snapshot());
     return tasks;
 }
 
 void ResultList::record(int id, bool recycled, const std::wstring& recoveryPath) {
+    if (id < 0 || id >= static_cast<int>(items_.size()) || !eligible(id)) return;
     auto& file = items_[id];
     if (recycled || !recoveryPath.empty()) {
         if (rowOf(id) >= 0) {
@@ -163,12 +206,23 @@ void ResultList::record(int id, bool recycled, const std::wstring& recoveryPath)
     if (recycled) {
         file.status = FileStatus::Recycled;
         --groups_[file.group].copies;
+        if (order_ == GroupOrder::Space || order_ == GroupOrder::Copies) orderDirty_ = true;
         --scan_.totalDup;
         scan_.wastedBytes -= group(id).fileSize;
     } else if (!recoveryPath.empty()) {
         // 暂存项只供定位和手动恢复，重试和全选都不能再次处理它。
-        file.status = FileStatus::Staged;
+        const bool renamed = fileName(path(id)) != fileName(recoveryPath);
         scan_.groups[file.group].files[file.file] = recoveryPath;
+        file.status = FileStatus::Staged;
+        if (renamed) {
+            if (file.file == 0 && order_ == GroupOrder::Name) orderDirty_ = true;
+            auto& visible = groups_[file.group].visible;
+            const bool match = matches(file.group);
+            if (visible != match) {
+                visible = match;
+                rebuild();
+            }
+        }
     } else {
         file.status = FileStatus::Failed;
     }

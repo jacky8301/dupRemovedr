@@ -7,6 +7,7 @@
 #include <commctrl.h>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -20,6 +21,7 @@ inline constexpr UINT WM_CHECK_SELECTION = WM_APP + 3;
 inline constexpr UINT_PTR CLEANUP_TIMER = 1;
 inline constexpr UINT_PTR PREVIEW_TIMER = 2;
 inline constexpr UINT_PTR COPY_TIMER = 3;
+inline constexpr UINT_PTR SCAN_TIMER = 4;
 
 struct CleanupOutcome {
     size_t row;
@@ -29,9 +31,13 @@ struct CleanupOutcome {
 
 // 工作线程只发布结果，由界面线程分批更新控件和扫描统计。
 struct CleanupProgress {
+    static constexpr size_t batchLimit = 512;
     std::mutex mutex;
+    std::condition_variable spaceAvailable;
     std::vector<CleanupOutcome> outcomes;
+    std::vector<CleanupOutcome> batch;  // 仅由界面线程消费，和工作线程的待处理队列交换
     std::wstring file;
+    bool fileChanged = false;
     bool finished = false;
     bool failed = false;
 };
@@ -91,6 +97,15 @@ struct DlgData {
 
     bool busy() const { return scanning || cleaning || closeAfterWork; }
     bool hasGroups() const { return !results.scan().groups.empty(); }
+
+    void cancelWorker() {
+        // 与清理队列的等待条件使用同一把锁，确保关闭窗口时不会丢失唤醒。
+        {
+            std::lock_guard<std::mutex> lock(cleanup.mutex);
+            cancelled.store(true);
+        }
+        cleanup.spaceAvailable.notify_one();
+    }
 
     ~DlgData() {
         DeleteObject(bodyFont);

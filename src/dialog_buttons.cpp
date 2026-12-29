@@ -146,7 +146,8 @@ void initButtonFeedback(HWND hDlg) {
     for (HWND child = GetWindow(hDlg, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
         wchar_t type[32]{};
         GetClassNameW(child, type, static_cast<int>(std::size(type)));
-        if (lstrcmpiW(type, L"Button") == 0) SetWindowSubclass(child, buttonFeedback, 1, 0);
+        if (CompareStringOrdinal(type, -1, L"Button", -1, TRUE) == CSTR_EQUAL)
+            SetWindowSubclass(child, buttonFeedback, 1, 0);
     }
 }
 

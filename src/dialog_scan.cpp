@@ -92,7 +92,7 @@ void updateScanControls(HWND hDlg, DlgData* d) {
 void cancelScan(HWND hDlg, DlgData& d) {
     if (!d.scanning || d.cancelled.load()) return;
 
-    d.cancelled.store(true);
+    d.cancelWorker();
     InvalidateRect(hDlg, nullptr, FALSE);
     SetDlgItemTextW(hDlg, IDC_STATUS, L"正在取消扫描…");
     EnableWindow(GetDlgItem(hDlg, IDC_SCAN_BTN), FALSE);
@@ -177,6 +177,13 @@ void startScan(HWND hDlg, DlgData& d, const std::wstring& folder) {
     updateScanControls(hDlg, &d);
     if (GetActiveWindow() == hDlg) SetFocus(GetDlgItem(hDlg, IDC_SCAN_BTN));
 
+    // 扫描完成消息投递失败时仍可接收结果，不需要在窗口空闲时常驻定时器。
+    if (!SetTimer(hDlg, SCAN_TIMER, 250, nullptr)) {
+        d.scanError = L"无法启动扫描定时器，请稍后重试";
+        d.scanReady.store(true);
+        handleScanDone(hDlg, &d);
+        return;
+    }
     try {
         d.worker = std::thread(scanThread, hDlg, &d, d.folder, d.options);
     } catch (...) {
@@ -217,6 +224,7 @@ INT_PTR handleScanProgress(HWND hDlg, DlgData* d) {
 
 INT_PTR handleScanDone(HWND hDlg, DlgData* d) {
     if (!d || !d->scanning || !d->scanReady.exchange(false)) return TRUE;
+    KillTimer(hDlg, SCAN_TIMER);
     if (d->worker.joinable()) d->worker.join();
     auto completed = std::move(d->pendingScan);
     d->pendingScan.reset();

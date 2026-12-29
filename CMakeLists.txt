@@ -4,8 +4,15 @@ project(dupRemover LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# 启用 Unicode。
-add_definitions(-DUNICODE -D_UNICODE)
+# 应用、核心库、测试与基准程序使用相同的字符集、警告级别和静态运行库。
+add_compile_definitions(UNICODE _UNICODE)
+if(MSVC)
+    add_compile_options(
+        "$<$<COMPILE_LANGUAGE:CXX>:/W4>"
+        "$<$<COMPILE_LANGUAGE:CXX>:/utf-8>"
+    )
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
 
 # 查找 Windows SDK。
 if(NOT CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION)
@@ -85,17 +92,6 @@ set_target_properties(${PROJECT_NAME} PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_SOURCE_DIR}/bin"
 )
 
-# 设置 MSVC 编译选项。
-if(MSVC)
-    target_compile_options(dupRemoverCore PRIVATE /W4 /utf-8)
-    target_compile_options(dupRemoverApp PRIVATE /W4 /utf-8)
-    target_compile_options(${PROJECT_NAME} PRIVATE /W4 /utf-8)
-    # 静态链接运行库，避免额外安装 VC++ 运行时。
-    set_target_properties(dupRemoverCore dupRemoverApp ${PROJECT_NAME} PROPERTIES
-        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
-    )
-endif()
-
 include(CTest)
 
 if(BUILD_TESTING)
@@ -142,19 +138,4 @@ if(BUILD_TESTING)
     add_test(NAME ui_96 COMMAND test_ui)
     set_tests_properties(ui_96 PROPERTIES ENVIRONMENT "DUPREMOVER_TEST_96=1"
         WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/ui-96")
-
-    if(MSVC)
-        target_compile_options(test_md5_vectors PRIVATE /W4 /utf-8)
-        target_compile_options(test_scanner PRIVATE /W4 /utf-8)
-        target_compile_options(test_result_list PRIVATE /W4 /utf-8)
-        target_compile_options(test_scan_errors PRIVATE /W4 /utf-8)
-        target_compile_options(benchmark_scanner PRIVATE /W4 /utf-8)
-        target_compile_options(test_ui PRIVATE /W4 /utf-8)
-        target_compile_options(test_cleanup PRIVATE /W4 /utf-8)
-        target_compile_options(test_cleanup_safety PRIVATE /W4 /utf-8)
-        target_compile_options(test_preview PRIVATE /W4 /utf-8)
-        set_target_properties(test_md5_vectors test_scanner test_result_list test_scan_errors benchmark_scanner test_ui test_cleanup test_cleanup_safety test_preview PROPERTIES
-            MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
-        )
-    endif()
 endif()

@@ -4,7 +4,7 @@
 #include "scanner.h"
 
 enum class GroupOrder { Path, Name, Space, Size, Copies };
-enum class FileStatus { Ready, Recycled, Failed, Staged };
+enum class FileStatus : uint8_t { Ready, Recycled, Failed, Staged };
 
 struct FileItem {
     int group;
@@ -17,6 +17,18 @@ struct Selection {
     int available = 0;
     int count = 0;
     uint64_t bytes = 0;
+};
+
+// 固定确认时的文件编号和保留项。清理期间禁止重置扫描结果，工作线程只读取尚未处理的路径。
+struct CleanupTarget {
+    int id;
+    int file;
+    int keeper;
+    const DuplicateGroup& group;
+
+    CleanupTask snapshot() const {
+        return {static_cast<size_t>(id), group.files[file], group.files[keeper], group.md5, group.fileSize};
+    }
 };
 
 // 文件编号在一次扫描内保持不变。搜索、排序和界面选择只影响行号映射。
@@ -47,6 +59,9 @@ public:
     bool toggle(int id);
     bool keep(int id);
     void checkVisible(bool checked);
+    std::vector<CleanupTarget> cleanupTargets() const &;
+    std::vector<CleanupTarget> cleanupTargets() const && = delete;
+    // 需要独立保存到下一次扫描之后时，复制完整的任务快照。
     std::vector<CleanupTask> tasks() const;
     void record(int id, bool recycled, const std::wstring& recoveryPath);
 
@@ -56,8 +71,10 @@ private:
         int keeper;
         int copies;
         int number;
+        bool visible = true;
     };
     int keeper(int id) const { return groups_[item(id).group].keeper; }
+    bool matches(int group) const;
     void rebuild();
     void setChecked(int id, bool checked);
 
@@ -71,6 +88,7 @@ private:
     std::wstring query_;
     GroupOrder order_ = GroupOrder::Path;
     bool reversed_ = false;
+    bool orderDirty_ = false;
     Selection selection_;
 };
 

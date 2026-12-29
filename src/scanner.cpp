@@ -3,7 +3,6 @@
 
 #include <windows.h>
 #include <winioctl.h>
-#include <unordered_map>
 #include <algorithm>
 #include <chrono>
 #include <atomic>
@@ -12,6 +11,7 @@
 #include <mutex>
 #include <thread>
 #include <filesystem>
+#include <utility>
 
 using ScanClock = std::chrono::steady_clock;
 
@@ -43,12 +43,16 @@ FileKind classifyFile(std::wstring_view path) {
     return FileKind::Other;
 }
 
-static std::wstring buildFindPattern(const std::wstring& folder) {
-    if (folder.empty()) return L"*";
-    if (folder.back() == L'\\' || folder.back() == L'/')
-        return folder + L"*";
-    return folder + L"\\*";
-}
+namespace {
+
+using CancelFn = DuplicateScanner::CancelFn;
+using ProgressFn = DuplicateScanner::ProgressFn;
+using DiscoveryFn = DuplicateScanner::DiscoveryFn;
+
+struct ScanFile {
+    std::wstring path;
+    uint64_t size;
+};
 
 static bool shouldCancel(const DuplicateScanner::CancelFn& isCancelled) {
     return isCancelled && isCancelled();
@@ -56,8 +60,10 @@ static bool shouldCancel(const DuplicateScanner::CancelFn& isCancelled) {
 
 // 只有明确没有寻道惩罚的本地磁盘才自动并发，查询失败时保守地串行读取。
 static unsigned hashWorkerLimit(const std::wstring& folder, unsigned requested) {
+    if (requested == 1) return 1;
     const unsigned cpuCount = (std::max)(1u, std::thread::hardware_concurrency());
     const unsigned limit = (std::min)(4u, cpuCount);
+    if (limit == 1) return 1;
     if (requested != 0) return (std::min)(requested, limit);
     wchar_t volumePath[MAX_PATH]{};
     wchar_t volumeName[MAX_PATH]{};
@@ -83,69 +89,66 @@ static unsigned hashWorkerLimit(const std::wstring& folder, unsigned requested) 
         ? limit : 1;
 }
 
-using HashFiles = std::vector<std::pair<std::wstring, uint64_t>>;
-using HashConsumer = std::function<void(size_t, const std::string&)>;
+// 文件列表在提交任务前完成排序，之后不再改变容量，任务仅保存指针和定长摘要。
+struct HashJob {
+    ScanFile* file;
+    std::optional<MD5::Digest> digest;
+    bool ready = false;
 
-static void hashSerial(const HashFiles& files, const std::vector<size_t>& candidates,
-                       uint64_t size, const DuplicateScanner::CancelFn& isCancelled,
-                       const HashConsumer& consume, ScanResult& stats) {
-    for (size_t index : candidates) {
-        if (shouldCancel(isCancelled)) return;
-        ++stats.hashedFiles;
-        consume(index, MD5::hashFile(files[index].first, isCancelled, size));
+    void read(MD5::ReadMode mode, const CancelFn& isCancelled) {
+        digest = MD5::readDigest(file->path, file->size, mode, isCancelled);
     }
-}
+};
 
-// 工作线程只发布摘要；取消检查、用户回调和统计仍在调用线程执行。
+using HashConsumer = std::function<void(const HashJob&)>;
+
+// 每个阶段至多启动一批线程。工作线程只读文件，用户回调及统计仍在调用线程执行。
 class ParallelHashBatch {
 public:
-    ParallelHashBatch(const HashFiles& files, const std::vector<size_t>& candidates, uint64_t size)
-        : files_(files), candidates_(candidates), size_(size),
-          digests_(candidates.size()), ready_(candidates.size(), false) {}
+    ParallelHashBatch(std::vector<HashJob>& jobs, MD5::ReadMode mode) : jobs_(jobs), mode_(mode) {}
 
-    ~ParallelHashBatch() { join(); }
+    ~ParallelHashBatch() {
+        stop_.store(true);
+        for (auto& thread : threads_) thread.join();
+    }
 
-    void start(unsigned workers) {
+    bool run(unsigned workers, const CancelFn& isCancelled, const HashConsumer& consume) {
         threads_.reserve(workers);
         for (unsigned worker = 0; worker < workers; ++worker)
             threads_.emplace_back([this] { hashNext(); });
-    }
 
-    void consume(const DuplicateScanner::CancelFn& isCancelled, const HashConsumer& consumer) {
-        for (size_t job = 0; job < candidates_.size(); ++job) {
-            if (shouldCancel(isCancelled)) return;
+        for (const auto& job : jobs_) {
+            if (shouldCancel(isCancelled)) return false;
             std::unique_lock<std::mutex> lock(mutex_);
-            while (!ready_[job] && !failure_) {
+            while (!job.ready && !failure_) {
+                if (!isCancelled) {
+                    completed_.wait(lock);
+                    continue;
+                }
                 completed_.wait_for(lock, std::chrono::milliseconds(10));
                 lock.unlock();
-                if (shouldCancel(isCancelled)) return;
+                if (shouldCancel(isCancelled)) return false;
                 lock.lock();
             }
             if (failure_) std::rethrow_exception(failure_);
             lock.unlock();
-            consumer(candidates_[job], digests_[job]);
+            consume(job);
         }
-    }
-
-    int join() {
-        stop_.store(true);
-        for (auto& thread : threads_) if (thread.joinable()) thread.join();
-        return started_.load();
+        return true;
     }
 
 private:
     void hashNext() {
         try {
+            const CancelFn stop = [this] { return stop_.load(); };
             while (!stop_.load()) {
-                const size_t job = next_.fetch_add(1);
-                if (job >= candidates_.size()) break;
-                ++started_;
-                auto digest = MD5::hashFile(files_[candidates_[job]].first,
-                    [this] { return stop_.load(); }, size_);
+                const size_t index = next_.fetch_add(1);
+                if (index >= jobs_.size()) break;
+                auto& job = jobs_[index];
+                job.read(mode_, stop);
                 {
                     std::lock_guard<std::mutex> lock(mutex_);
-                    digests_[job] = std::move(digest);
-                    ready_[job] = true;
+                    job.ready = true;
                 }
                 completed_.notify_one();
             }
@@ -159,60 +162,54 @@ private:
         }
     }
 
-    const HashFiles& files_;
-    const std::vector<size_t>& candidates_;
-    uint64_t size_;
-    std::vector<std::string> digests_;
-    std::vector<bool> ready_;
+    std::vector<HashJob>& jobs_;
+    MD5::ReadMode mode_;
     std::vector<std::thread> threads_;
     std::atomic<size_t> next_{0};
-    std::atomic<int> started_{0};
     std::atomic<bool> stop_{false};
     std::mutex mutex_;
     std::condition_variable completed_;
     std::exception_ptr failure_;
 };
 
-static void hashCandidates(const HashFiles& files, const std::vector<size_t>& candidates,
-    uint64_t size, unsigned workerLimit, const DuplicateScanner::CancelFn& isCancelled,
-    const HashConsumer& consume, ScanResult& stats) {
-    unsigned workers = static_cast<unsigned>((std::min)(
-        static_cast<size_t>(workerLimit), candidates.size()));
-    // 小批次的线程创建开销可能超过收益，至少有 8 MiB 待校验内容才并行。
-    constexpr uint64_t parallelBytes = 8 * 1024 * 1024;
-    if (size < 256 * 1024 || size < (parallelBytes + candidates.size() - 1) / candidates.size())
-        workers = 1;
-    stats.hashWorkers = (std::max)(stats.hashWorkers, workers);
-    if (workers <= 1) {
-        hashSerial(files, candidates, size, isCancelled, consume, stats);
-        return;
+bool useParallelReads(const std::vector<HashJob>& jobs, MD5::ReadMode mode) {
+    // 大量小文件主要受打开文件的开销影响。少量大文件只在完整校验达到 8 MiB 时并行。
+    if (jobs.size() >= 64) return true;
+    if (mode == MD5::ReadMode::Sample) return false;
+    uint64_t bytes = 0;
+    for (const auto& job : jobs) {
+        bytes += job.file->size;
+        if (bytes >= 8 * 1024 * 1024) return true;
     }
-    ParallelHashBatch batch(files, candidates, size);
-    try {
-        batch.start(workers);
-        batch.consume(isCancelled, consume);
-    } catch (...) {
-        // 创建线程或用户回调抛出异常时，也要先等待所有读取结束并记录统计。
-        stats.hashedFiles += batch.join();
-        throw;
-    }
-    stats.hashedFiles += batch.join();
+    return false;
 }
 
-// ---- File Enumeration ---------------------------------------------------
+bool readBatch(std::vector<HashJob>& jobs, MD5::ReadMode mode, unsigned workers,
+               const CancelFn& isCancelled, const HashConsumer& consume, ScanResult& stats) {
+    if (shouldCancel(isCancelled)) return false;
+    if (workers > 1) {
+        stats.hashWorkers = (std::max)(stats.hashWorkers, workers);
+        return ParallelHashBatch(jobs, mode).run(workers, isCancelled, consume);
+    }
+    for (auto& job : jobs) {
+        if (shouldCancel(isCancelled)) return false;
+        job.read(mode, isCancelled);
+        if (shouldCancel(isCancelled)) return false;
+        consume(job);
+    }
+    return true;
+}
 
-std::vector<std::pair<std::wstring, uint64_t>>
-DuplicateScanner::enumerateFiles(const std::wstring& folder,
-                                  CancelFn isCancelled, const ScanOptions& options,
-                                  const DiscoveryFn& onDiscovery) {
-    std::vector<std::pair<std::wstring, uint64_t>> result;
+std::vector<ScanFile> enumerateFiles(const std::wstring& folder, const CancelFn& isCancelled,
+                                     const ScanOptions& options, const DiscoveryFn& onDiscovery) {
+    std::vector<ScanFile> result;
     std::vector<std::wstring> dirs;
     dirs.push_back(folder);
 
     while (!dirs.empty()) {
         if (shouldCancel(isCancelled)) break;
 
-        std::wstring currentDir = dirs.back();
+        std::wstring currentDir = std::move(dirs.back());
         dirs.pop_back();
         if (onDiscovery) onDiscovery(static_cast<int>(result.size()), currentDir);
 
@@ -220,7 +217,9 @@ DuplicateScanner::enumerateFiles(const std::wstring& folder,
         if (attributes == INVALID_FILE_ATTRIBUTES) throw ScanError(currentDir, GetLastError());
         if (!(attributes & FILE_ATTRIBUTE_DIRECTORY)) throw ScanError(currentDir, ERROR_DIRECTORY);
 
-        std::wstring pattern = buildFindPattern(currentDir);
+        std::wstring prefix = currentDir;
+        if (prefix.back() != L'\\' && prefix.back() != L'/') prefix += L'\\';
+        const std::wstring pattern = prefix + L'*';
         WIN32_FIND_DATAW fd;
         HANDLE hFind = FindFirstFileExW(pattern.c_str(), FindExInfoBasic, &fd,
             FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
@@ -240,28 +239,20 @@ DuplicateScanner::enumerateFiles(const std::wstring& folder,
         do {
             if (shouldCancel(isCancelled)) return result;
 
-            if (wcscmp(fd.cFileName, L".")  == 0 ||
-                wcscmp(fd.cFileName, L"..") == 0)
-                continue;
-
-            std::wstring fullPath = currentDir;
-            if (!fullPath.empty() && fullPath.back() != L'\\' && fullPath.back() != L'/')
-                fullPath += L'\\';
-            fullPath += fd.cFileName;
-
             if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-                // 失败或中断后留下的暂存副本需要人工恢复，不能再次当作重复文件清理。
-                if (std::wstring(fd.cFileName).find(L".dupRemover-staging-") == 0) continue;
-                // 不递归目录联接和符号链接，避免循环及重复遍历。
-                if (options.recursive && !(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
-                    dirs.push_back(fullPath);
+                // 跳过联接和符号链接，也不重新扫描等待人工恢复的暂存副本。
+                if (!options.recursive || (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+                const std::wstring_view name(fd.cFileName);
+                if (name == L"." || name == L".." || name.find(L".dupRemover-staging-") == 0) continue;
+                dirs.push_back(prefix + fd.cFileName);
             } else {
                 ULARGE_INTEGER size;
                 size.LowPart  = fd.nFileSizeLow;
                 size.HighPart = fd.nFileSizeHigh;
                 if (size.QuadPart == 0 || size.QuadPart < options.minimumBytes) continue;
                 if (options.kind != FileKind::Any && classifyFile(fd.cFileName) != options.kind) continue;
-                result.emplace_back(fullPath, size.QuadPart);
+                // 通过所有过滤条件后再拼接路径，只保留一份字符串。
+                result.push_back({prefix + fd.cFileName, size.QuadPart});
                 if (onDiscovery && result.size() % 256 == 0)
                     onDiscovery(static_cast<int>(result.size()), currentDir);
             }
@@ -272,105 +263,130 @@ DuplicateScanner::enumerateFiles(const std::wstring& folder,
     return result;
 }
 
-// ---- Hash-based Grouping ------------------------------------------------
+using ReportFile = std::function<void(const std::wstring&)>;
 
-std::vector<DuplicateGroup>
-DuplicateScanner::groupByHash(
-    const std::vector<std::pair<std::wstring, uint64_t>>& files,
-    ProgressFn onProgress,
-    CancelFn isCancelled,
-    ScanResult& stats, unsigned maxHashWorkers)
-{
-    std::unordered_map<uint64_t, std::vector<size_t>> sizes;
-    for (size_t i = 0; i < files.size(); ++i) {
-        if (shouldCancel(isCancelled)) return {};
-        sizes[files[i].second].push_back(i);
-    }
-    const int total = static_cast<int>(files.size());
-    int completed = 0;
-    auto report = [&](const std::wstring& path) {
-        if (onProgress) onProgress(++completed, total, path);
-        else ++completed;
-    };
-    std::vector<DuplicateGroup> result;
-    for (const auto& [size, indices] : sizes) {
-        if (shouldCancel(isCancelled)) return {};
-        if (indices.size() == 1) {
-            // 大小唯一的文件无需打开，也不需要读取内容。
-            report(files[indices.front()].first);
-            continue;
-        }
-        std::unordered_map<std::string, std::vector<size_t>> samples;
-        for (size_t index : indices) {
-            if (shouldCancel(isCancelled)) return {};
-            const auto sampleStart = ScanClock::now();
-            auto hash = MD5::hashFileSample(files[index].first, size, isCancelled);
-            stats.sampleMilliseconds += elapsedMilliseconds(sampleStart);
-            if (size <= MD5::sampleBytes) ++stats.hashedFiles;
-            else ++stats.sampledFiles;
-            if (hash.empty()) {
-                ++stats.unreadable;
-                report(files[index].first);
-            } else samples[hash].push_back(index);
-        }
-        for (const auto& [sample, candidates] : samples) {
-            if (shouldCancel(isCancelled)) return {};
-            std::unordered_map<std::string, std::vector<std::wstring>> hashes;
-            auto consume = [&](size_t index, const std::string& hash) {
-                if (!hash.empty()) hashes[hash].push_back(files[index].first);
-                else ++stats.unreadable;
-                report(files[index].first);
-            };
-            // 小文件已完整读取；只有采样相同的大文件才进入完整校验。
-            if (size > MD5::sampleBytes && candidates.size() > 1) {
-                const auto hashStart = ScanClock::now();
-                hashCandidates(files, candidates, size, maxHashWorkers, isCancelled, consume, stats);
-                stats.hashMilliseconds += elapsedMilliseconds(hashStart);
-            } else {
-                for (size_t index : candidates) {
-                    if (shouldCancel(isCancelled)) return {};
-                    if (size <= MD5::sampleBytes) consume(index, sample);
-                    else report(files[index].first);
-                }
-            }
-            for (auto& [hash, paths] : hashes) {
-                if (paths.size() < 2) continue;
-                std::sort(paths.begin(), paths.end());
-                result.push_back({hash, std::move(paths), size});
-            }
-        }
-    }
-    // 固定分组与保留文件的顺序，结果不受哈希表遍历顺序影响。
-    std::sort(result.begin(), result.end(), [](const DuplicateGroup& a, const DuplicateGroup& b) {
-        return a.files.front() < b.files.front();
+// 相同大小和摘要的任务连续排列。仅在完整读取后生成重复组，采样命中只进入下一轮。
+bool collectGroups(std::vector<HashJob>& jobs, MD5::ReadMode mode, const CancelFn& isCancelled,
+                   const ReportFile& report, std::vector<DuplicateGroup>& groups) {
+    if (shouldCancel(isCancelled)) return false;
+    std::sort(jobs.begin(), jobs.end(), [](const HashJob& a, const HashJob& b) {
+        if (a.file->size != b.file->size) return a.file->size < b.file->size;
+        return a.digest < b.digest;
     });
-    return result;
+    size_t pending = 0;
+    for (size_t first = 0, end = 0; first < jobs.size(); first = end) {
+        if (shouldCancel(isCancelled)) return false;
+        const auto& job = jobs[first];
+        const auto size = job.file->size;
+        end = first + 1;
+        while (end < jobs.size() && jobs[end].file->size == size && jobs[end].digest == job.digest)
+            ++end;
+        if (!job.digest) continue;
+
+        if (mode == MD5::ReadMode::Sample && size > MD5::sampleBytes) {
+            if (end == first + 1) {
+                report(job.file->path);
+            } else {
+                // 复用任务存储，清空采样结果和就绪标记，下一轮只读取仍可能重复的文件。
+                for (size_t i = first; i < end; ++i)
+                    jobs[pending++] = {jobs[i].file, {}};
+            }
+        } else if (end > first + 1) {
+            DuplicateGroup group{MD5::toHex(*job.digest), {}, size};
+            group.files.reserve(end - first);
+            for (size_t i = first; i < end; ++i)
+                group.files.push_back(std::move(jobs[i].file->path));
+            std::sort(group.files.begin(), group.files.end());
+            groups.push_back(std::move(group));
+        }
+    }
+    jobs.resize(pending);
+    return true;
 }
 
-// ---- Public API ---------------------------------------------------------
+bool groupByHash(std::vector<ScanFile>& files, const std::wstring& folder, unsigned maxHashWorkers,
+                 const ProgressFn& onProgress, const CancelFn& isCancelled, ScanResult& result) {
+    int completed = 0;
+    const auto report = [&](const std::wstring& path) {
+        if (onProgress) onProgress(++completed, result.totalFiles, path);
+    };
+
+    // 直接在文件列表中按大小分段，避免为每个仅出现一次的大小分配哈希节点和索引数组。
+    std::sort(files.begin(), files.end(), [](const ScanFile& a, const ScanFile& b) {
+        return a.size < b.size;
+    });
+    std::vector<HashJob> jobs;
+    for (size_t i = 0; i < files.size(); ++i) {
+        if (shouldCancel(isCancelled)) return false;
+        auto& file = files[i];
+        if ((i && files[i - 1].size == file.size) ||
+            (i + 1 < files.size() && files[i + 1].size == file.size)) {
+            jobs.push_back({&file, {}});
+        } else {
+            report(file.path);
+            std::wstring{}.swap(file.path);
+        }
+    }
+    unsigned limit = 0;
+    for (auto mode : {MD5::ReadMode::Sample, MD5::ReadMode::Full}) {
+        if (jobs.empty()) break;
+        // 只在首次达到并行阈值时查询磁盘，后续阶段复用同一上限。
+        unsigned workers = 1;
+        if (jobs.size() > 1 && useParallelReads(jobs, mode)) {
+            if (!limit) limit = hashWorkerLimit(folder, maxHashWorkers);
+            workers = static_cast<unsigned>((std::min)(size_t{limit}, jobs.size()));
+        }
+        const auto start = ScanClock::now();
+        const auto consume = [&](const HashJob& job) {
+            const bool sample = mode == MD5::ReadMode::Sample && job.file->size > MD5::sampleBytes;
+            if (sample) ++result.sampledFiles;
+            else ++result.hashedFiles;
+            if (!job.digest) ++result.unreadable;
+            // 成功采样的大文件需等到确定不重复或完整读取后再报告。
+            if (!sample || !job.digest) report(job.file->path);
+        };
+        if (!readBatch(jobs, mode, workers, isCancelled, consume, result)) return false;
+        if (mode == MD5::ReadMode::Sample) result.sampleMilliseconds = elapsedMilliseconds(start);
+        else result.hashMilliseconds = elapsedMilliseconds(start);
+        if (!collectGroups(jobs, mode, isCancelled, report, result.groups)) return false;
+    }
+    // 固定分组与保留文件的顺序，结果不受目录枚举及线程完成顺序影响。
+    std::sort(result.groups.begin(), result.groups.end(), [](const DuplicateGroup& a, const DuplicateGroup& b) {
+        return a.files.front() < b.files.front();
+    });
+    return true;
+}
+
+} // 匿名命名空间
 
 ScanResult DuplicateScanner::scan(const std::wstring& folder,
                                    ProgressFn onProgress,
                                    CancelFn isCancelled, unsigned maxHashWorkers,
                                    const ScanOptions& options, DiscoveryFn onDiscovery) {
     ScanResult result;
-    if (shouldCancel(isCancelled)) return result;
+    // 一旦回调报告取消就保持取消状态，防止单次信号被枚举或文件读取消耗后发布部分结果。
+    bool stopped = false;
+    CancelFn cancel;
+    if (isCancelled) {
+        cancel = [&] {
+            if (!stopped) stopped = isCancelled();
+            return stopped;
+        };
+    }
+    if (shouldCancel(cancel)) return result;
     if (folder.empty()) throw ScanError(folder, ERROR_INVALID_NAME);
     std::error_code error;
     const auto absoluteFolder = std::filesystem::absolute(folder, error).lexically_normal().wstring();
     if (error) throw ScanError(folder, static_cast<uint32_t>(error.value()));
     const auto enumerateStart = ScanClock::now();
-    auto files = enumerateFiles(absoluteFolder, isCancelled, options, onDiscovery);
+    auto files = enumerateFiles(absoluteFolder, cancel, options, onDiscovery);
     result.enumerateMilliseconds = elapsedMilliseconds(enumerateStart);
     result.totalFiles = static_cast<int>(files.size());
-    if (shouldCancel(isCancelled)) return result;
+    if (shouldCancel(cancel)) return result;
 
-    result.groups = groupByHash(files, onProgress, isCancelled, result,
-        files.empty() ? 1 : hashWorkerLimit(absoluteFolder, maxHashWorkers));
-    if (shouldCancel(isCancelled)) {
+    if (!groupByHash(files, absoluteFolder, maxHashWorkers, onProgress, cancel, result) ||
+        shouldCancel(cancel)) {
         result.groups.clear();
-        result.totalDup = 0;
-        result.wastedBytes = 0;
         return result;
     }
 

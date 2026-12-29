@@ -1,7 +1,8 @@
 #include "md5.h"
 #include <windows.h>
+#include <algorithm>
 #include <cstring>
-#include <memory>
+#include <vector>
 
 // ---- MD5 core (RFC 1321) ------------------------------------------------
 
@@ -60,25 +61,31 @@ void MD5::reset() {
 }
 
 void MD5::update(const void* data, size_t length) {
+    if (length == 0) return;
     auto* input = static_cast<const uint8_t*>(data);
-    size_t index = static_cast<size_t>(m_count / 8) % 64;
+    const size_t index = static_cast<size_t>(m_count / 8) % 64;
     m_count += static_cast<uint64_t>(length) * 8;
 
-    size_t partLen = 64 - index;
-    size_t i = 0;
-    if (length >= partLen) {
-        std::memcpy(m_buffer + index, input, partLen);
+    if (index) {
+        const size_t part = (std::min)(length, 64 - index);
+        std::memcpy(m_buffer + index, input, part);
+        if (index + part < 64) return;
         transform(m_buffer);
-        for (i = partLen; i + 63 < length; i += 64) {
-            transform(input + i);
-        }
-        index = 0;
+        input += part;
+        length -= part;
     }
-    std::memcpy(m_buffer + index, input + i, length - i);
+    while (length >= 64) {
+        transform(input);
+        input += 64;
+        length -= 64;
+    }
+    if (length) std::memcpy(m_buffer, input, length);
 }
 
 void MD5::transform(const uint8_t block[64]) {
-    auto* x = reinterpret_cast<const uint32_t*>(block);
+    // 输入可以从任意字节开始，不能假设它满足 uint32_t 的对齐及别名要求。
+    uint32_t x[16];
+    std::memcpy(x, block, sizeof(x));
     uint32_t a = m_state[0], b = m_state[1], c = m_state[2], d = m_state[3];
 
     // Round 1
@@ -184,78 +191,93 @@ bool unchanged(HANDLE file, const BY_HANDLE_FILE_INFORMATION& before) {
            CompareFileTime(&before.ftLastWriteTime, &after.ftLastWriteTime) == 0;
 }
 
-bool fileInfo(HANDLE file, uint64_t expectedSize, BY_HANDLE_FILE_INFORMATION& info) {
-    if (!GetFileInformationByHandle(file, &info)) return false;
-    const uint64_t size = (static_cast<uint64_t>(info.nFileSizeHigh) << 32) |
-                          info.nFileSizeLow;
-    return expectedSize == (std::numeric_limits<uint64_t>::max)() || size == expectedSize;
+bool readAll(HANDLE file, uint64_t remaining, MD5& md5, const std::function<bool()>& isCancelled) {
+    // 小文件直接在栈上读取。线程缓冲区按需扩展两档，避免为每一种文件长度重新分配。
+    uint8_t smallBuffer[MD5::sampleBytes];
+    uint8_t* buffer = smallBuffer;
+    DWORD chunkBytes = sizeof(smallBuffer);
+    if (remaining > sizeof(smallBuffer)) {
+        thread_local std::vector<uint8_t> scratch;
+        const size_t preferred = remaining < 2 * 1024 * 1024 ? 128 * 1024 : 256 * 1024;
+        if (scratch.size() < preferred) scratch.resize(preferred);
+        buffer = scratch.data();
+        chunkBytes = static_cast<DWORD>(scratch.size());
+    }
+    // 读取前已经取得长度，正常读完后无需再发起一次空读。提前到达文件尾视为失败。
+    while (remaining) {
+        if (cancelled(isCancelled)) return false;
+        const DWORD count = static_cast<DWORD>((std::min)(remaining, uint64_t{chunkBytes}));
+        DWORD read = 0;
+        if (!ReadFile(file, buffer, count, &read, nullptr) || read == 0) return false;
+        md5.update(buffer, read);
+        remaining -= read;
+    }
+    return true;
+}
+
+bool readSample(HANDLE file, uint64_t size, MD5& md5, const std::function<bool()>& isCancelled) {
+    constexpr DWORD blockSize = static_cast<DWORD>(MD5::sampleBytes / 3);
+    uint8_t buffer[blockSize];
+    const uint64_t offsets[] = {0, (size - blockSize) / 2, size - blockSize};
+    for (uint64_t offset : offsets) {
+        if (cancelled(isCancelled)) return false;
+        LARGE_INTEGER position{};
+        position.QuadPart = static_cast<LONGLONG>(offset);
+        DWORD read = 0;
+        if ((offset && !SetFilePointerEx(file, position, nullptr, FILE_BEGIN)) ||
+            !ReadFile(file, buffer, blockSize, &read, nullptr) || read != blockSize) return false;
+        md5.update(buffer, read);
+    }
+    return true;
+}
+
+// 调用方保证句柄位于文件开头，按同一个句柄检查读取前后的长度与修改时间。
+std::optional<MD5::Digest> digestAtStart(HANDLE file, uint64_t expectedSize, MD5::ReadMode mode,
+                                         const std::function<bool()>& isCancelled) {
+    if (cancelled(isCancelled)) return {};
+    BY_HANDLE_FILE_INFORMATION before{};
+    if (!GetFileInformationByHandle(file, &before)) return {};
+    const uint64_t size = (static_cast<uint64_t>(before.nFileSizeHigh) << 32) | before.nFileSizeLow;
+    if (expectedSize != (std::numeric_limits<uint64_t>::max)() && size != expectedSize) return {};
+
+    MD5 md5;
+    const bool success = mode == MD5::ReadMode::Sample && size > MD5::sampleBytes
+        ? readSample(file, size, md5, isCancelled) : readAll(file, size, md5, isCancelled);
+    if (!success || cancelled(isCancelled) || !unchanged(file, before)) return {};
+    return md5.finalize();
 }
 
 } // 匿名命名空间
 
-std::string MD5::hashFile(const std::wstring& filepath,
-                         const std::function<bool()>& isCancelled,
-                         uint64_t expectedSize) {
+std::optional<MD5::Digest> MD5::readDigest(const std::wstring& filepath, uint64_t expectedSize,
+                                          ReadMode mode, const std::function<bool()>& isCancelled) {
     if (cancelled(isCancelled)) return {};
+    const DWORD flags = mode == ReadMode::Sample && expectedSize > sampleBytes
+        ? FILE_FLAG_RANDOM_ACCESS : FILE_FLAG_SEQUENTIAL_SCAN;
     ReadHandle file{CreateFileW(filepath.c_str(), GENERIC_READ,
-        FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-        FILE_FLAG_SEQUENTIAL_SCAN, nullptr)};
+        FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, flags, nullptr)};
     if (file.value == INVALID_HANDLE_VALUE) return {};
-    return hashOpenFile(file.value, isCancelled, expectedSize);
+    return digestAtStart(file.value, expectedSize, mode, isCancelled);
 }
 
-std::string MD5::hashOpenFile(void* fileHandle,
-                             const std::function<bool()>& isCancelled,
-                             uint64_t expectedSize) {
+std::string MD5::hashFile(const std::wstring& filepath, const std::function<bool()>& isCancelled,
+                          uint64_t expectedSize) {
+    const auto digest = readDigest(filepath, expectedSize, ReadMode::Full, isCancelled);
+    return digest ? toHex(*digest) : std::string{};
+}
+
+std::string MD5::hashOpenFile(void* fileHandle, const std::function<bool()>& isCancelled,
+                              uint64_t expectedSize) {
     if (cancelled(isCancelled)) return {};
     HANDLE file = static_cast<HANDLE>(fileHandle);
     LARGE_INTEGER start{};
     if (!SetFilePointerEx(file, start, nullptr, FILE_BEGIN)) return {};
-    BY_HANDLE_FILE_INFORMATION before{};
-    if (!fileInfo(file, expectedSize, before)) return {};
-
-    MD5 md5;
-    // 每个扫描线程复用缓冲区，避免为每个文件重新分配和清零。
-    constexpr DWORD bufferSize = 1024 * 1024;
-    thread_local auto buffer = std::make_unique<uint8_t[]>(bufferSize);
-    for (;;) {
-        if (cancelled(isCancelled)) return {};
-        DWORD bytesRead = 0;
-        // 直接检查 ReadFile 的返回值，成功读取不依赖残留错误码。
-        if (!ReadFile(file, buffer.get(), bufferSize, &bytesRead, nullptr)) return {};
-        if (bytesRead == 0) break;
-        md5.update(buffer.get(), bytesRead);
-    }
-    if (cancelled(isCancelled) || !unchanged(file, before)) return {};
-    return toHex(md5.finalize());
+    const auto digest = digestAtStart(file, expectedSize, ReadMode::Full, isCancelled);
+    return digest ? toHex(*digest) : std::string{};
 }
 
 std::string MD5::hashFileSample(const std::wstring& filepath, uint64_t expectedSize,
                                const std::function<bool()>& isCancelled) {
-    if (expectedSize <= sampleBytes)
-        return hashFile(filepath, isCancelled, expectedSize);
-    if (cancelled(isCancelled)) return {};
-    ReadHandle file{CreateFileW(filepath.c_str(), GENERIC_READ,
-        FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-        FILE_FLAG_RANDOM_ACCESS, nullptr)};
-    if (file.value == INVALID_HANDLE_VALUE) return {};
-    BY_HANDLE_FILE_INFORMATION before{};
-    if (!fileInfo(file.value, expectedSize, before)) return {};
-
-    MD5 md5;
-    constexpr DWORD blockSize = static_cast<DWORD>(sampleBytes / 3);
-    uint8_t buffer[blockSize];
-    const uint64_t offsets[] = {0, (expectedSize - blockSize) / 2, expectedSize - blockSize};
-    for (uint64_t offset : offsets) {
-        if (cancelled(isCancelled)) return {};
-        LARGE_INTEGER position{};
-        position.QuadPart = static_cast<LONGLONG>(offset);
-        DWORD bytesRead = 0;
-        if (!SetFilePointerEx(file.value, position, nullptr, FILE_BEGIN) ||
-            !ReadFile(file.value, buffer, blockSize, &bytesRead, nullptr) ||
-            bytesRead != blockSize) return {};
-        md5.update(buffer, bytesRead);
-    }
-    if (cancelled(isCancelled) || !unchanged(file.value, before)) return {};
-    return toHex(md5.finalize());
+    const auto digest = readDigest(filepath, expectedSize, ReadMode::Sample, isCancelled);
+    return digest ? toHex(*digest) : std::string{};
 }

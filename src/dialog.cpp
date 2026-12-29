@@ -31,7 +31,8 @@ void requestClose(HWND hDlg, DlgData* d) {
     if (d && !d->previewLoader.stopped()) {
         SetDlgItemTextW(hDlg, IDC_STATUS, L"正在结束图片预览…");
         EnableWindow(GetDlgItem(hDlg, IDC_CLOSE_BTN), FALSE);
-        return;
+        // 仅在等待解码退出时轮询。若定时器无法启动，析构函数仍会等待线程结束。
+        if (SetTimer(hDlg, PREVIEW_TIMER, 80, nullptr)) return;
     }
     EndDialog(hDlg, 0);
 }
@@ -64,10 +65,6 @@ static INT_PTR initializeDialog(HWND hDlg) {
     initButtonFeedback(hDlg);
     updateFonts(hDlg, *d);
     selectPreview(hDlg, *d, -1);
-    if (!SetTimer(hDlg, PREVIEW_TIMER, 80, nullptr)) {
-        EndDialog(hDlg, 1);
-        return TRUE;
-    }
     SetWindowTheme(GetDlgItem(hDlg, IDC_PROGRESS), L"", L"");
     SendDlgItemMessageW(hDlg, IDC_PROGRESS, PBM_SETBARCOLOR, 0, ui::accent);
     SendDlgItemMessageW(hDlg, IDC_PROGRESS, PBM_SETBKCOLOR, 0, ui::canvas);
@@ -129,10 +126,10 @@ INT_PTR CALLBACK DlgProc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp) {
             return TRUE;
         }
         if (wp == CLEANUP_TIMER && d) { refreshCleanup(hDlg, *d); return TRUE; }
+        if (wp == SCAN_TIMER && d) return handleScanDone(hDlg, d);
         if (wp == PREVIEW_TIMER && d) {
-            if (d->scanning && d->scanReady.load()) return handleScanDone(hDlg, d);
-            refreshPreview(hDlg, *d);
-            if (d->closeAfterWork && !d->scanning && !d->cleaning) requestClose(hDlg, d);
+            if (!d->closeAfterWork) refreshPreview(hDlg, *d);
+            else if (!d->scanning && !d->cleaning) requestClose(hDlg, d);
             return TRUE;
         }
         break;
@@ -167,11 +164,12 @@ INT_PTR CALLBACK DlgProc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_DESTROY:
         if (!d) return TRUE;
+        KillTimer(hDlg, SCAN_TIMER);
         KillTimer(hDlg, PREVIEW_TIMER);
         KillTimer(hDlg, COPY_TIMER);
         KillTimer(hDlg, CLEANUP_TIMER);
         releaseInput(hDlg, *d);
-        d->cancelled.store(true);
+        d->cancelWorker();
         if (d->worker.joinable()) d->worker.join();
         if (d->graphicsToken) Gdiplus::GdiplusShutdown(d->graphicsToken);
         BufferedPaintUnInit();

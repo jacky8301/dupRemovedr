@@ -176,7 +176,7 @@ static LRESULT drawListView(NMLVCUSTOMDRAW* draw, DlgData* d) {
     const bool selected = ListView_GetItemState(list, row, LVIS_SELECTED) != 0;
     const bool hot = ListView_GetHotItem(list) == row;
     const int number = results.groupNumber(id);
-    const COLORREF bg = selected ? ui::selected : hot ? ui::canvas : number % 2 ? ui::surface : ui::subtle;
+    const COLORREF bg = selected ? ui::selected : hot ? ui::canvas : (number % 2) ? ui::surface : ui::subtle;
     ui::fill(dc, bounds, bg);
     if (file.file == 0 && row != 0)
         ui::fill(dc, {bounds.left, bounds.top, bounds.right, bounds.top + 1}, ui::line);
@@ -228,7 +228,10 @@ static LRESULT drawListView(NMLVCUSTOMDRAW* draw, DlgData* d) {
             }
             if (cell.right > cell.left) {
                 const UINT align = col == 4 ? DT_RIGHT : col == 3 ? DT_PATH_ELLIPSIS : DT_LEFT;
-                ui::text(dc, cell, col == 2 ? d->bodyFont : d->captionFont, columnText(*d, id, col),
+                const auto size = col == 4 ? fmtSize(results.group(id).fileSize) : std::wstring{};
+                const auto text = col == 2 ? fileName(results.path(id)) : col == 3 ?
+                    folderOf(results.path(id), d->folder) : std::wstring_view(size);
+                ui::text(dc, cell, col == 2 ? d->bodyFont : d->captionFont, text,
                          results.removed(id) ? ui::faint : col == 3 ? ui::muted : ui::ink, align);
             }
         }

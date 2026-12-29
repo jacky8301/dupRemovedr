@@ -196,6 +196,24 @@ static void pressKey(HWND control, WPARAM key, bool ctrl = false) {
     SetKeyboardState(original);
 }
 
+static bool checkIdleTimers(HWND window) {
+    // 先排空停止定时器前已经投递的消息，再检查一个完整的扫描定时周期。
+    pumpMessages();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(320);
+    bool idle = true;
+    while (std::chrono::steady_clock::now() < deadline) {
+        MSG msg{};
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            if (msg.hwnd == window && msg.message == WM_TIMER &&
+                (msg.wParam == SCAN_TIMER || msg.wParam == PREVIEW_TIMER)) idle = false;
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        Sleep(5);
+    }
+    return expect(idle, "空闲窗口不轮询扫描结果或预览线程");
+}
+
 static bool previewScenario(HWND window, DlgData& state) {
     // 生成几何测试图，便于肉眼核对宽高比、颜色和预览位置。
     const auto path = root / L"山间日落.png";
@@ -377,6 +395,8 @@ int main() {
     };
     auto* state = reinterpret_cast<DlgData*>(GetWindowLongPtrW(window, GWLP_USERDATA));
     bool ok = snapshot(window, L"ui-ready.png");
+    ok &= expect(state->previewLoader.stopped(), "未选择文件时未启动预览线程");
+    ok &= checkIdleTimers(window);
     std::printf("窗口 DPI %u\n", GetDpiForWindow(window));
     ok &= !classic || GetDpiForWindow(window) == 96;
     ok &= expect(shown(window, IDC_BROWSE_BTN) && !shown(window, IDC_SCAN_BTN) && shown(window, IDC_TYPE_BTN) &&
@@ -416,6 +436,7 @@ int main() {
     ok &= shown(window, IDC_SEARCH_EDIT) && shown(window, IDC_SCAN_BTN);
     ok &= SendDlgItemMessageW(window, IDC_PROGRESS, PBM_GETPOS, 0, 0) == 1000;
     ok &= waitForPreview(*state);
+    ok &= checkIdleTimers(window);
     ok &= snapshot(window, L"ui-completed.png");
     ok &= previewScenario(window, *state);
     resize(860, 680);

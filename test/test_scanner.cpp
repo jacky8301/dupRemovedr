@@ -7,11 +7,13 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <set>
 #include <string>
 #include <vector>
 #include <atomic>
 #include <stdexcept>
 #include <thread>
+#include <utility>
 
 namespace fs = std::filesystem;
 
@@ -23,10 +25,9 @@ struct TempDir {
     TempDir() {
         wchar_t buffer[MAX_PATH] = {};
         GetTempPathW(MAX_PATH, buffer);
-        path = fs::path(buffer) /
-               (L"dupRemoverScannerTest-" + std::to_wstring(GetCurrentProcessId()));
-        fs::remove_all(path);
-        fs::create_directories(path);
+        path = fs::path(buffer) / (L"dupRemoverScannerTest-" + std::to_wstring(GetCurrentProcessId()) +
+            L"-" + std::to_wstring(GetTickCount64()));
+        if (!fs::create_directory(path)) throw std::runtime_error("无法创建独立扫描样本目录");
     }
 
     ~TempDir() {
@@ -39,6 +40,8 @@ void writeFile(const fs::path& path, const std::string& contents) {
     fs::create_directories(path.parent_path());
     std::ofstream file(path, std::ios::binary);
     file.write(contents.data(), static_cast<std::streamsize>(contents.size()));
+    file.close();
+    if (!file) throw std::runtime_error("无法写入扫描样本");
 }
 
 const DuplicateGroup* findGroupBySize(const ScanResult& result, uint64_t size,
@@ -130,6 +133,14 @@ bool testCancellationBeforeHashing() {
     ok &= expect(result.groups.empty(), "immediate cancellation returns no groups");
     ok &= expect(result.totalDup == 0, "immediate cancellation returns no duplicates");
     ok &= expect(result.wastedBytes == 0, "immediate cancellation returns no waste");
+    writeFile(temp.path / L"child" / L"c.bin", "same");
+    bool pulse = false;
+    int progress = 0;
+    result = scanner.scan(temp.path.wstring(), [&](int, int, const auto&) { ++progress; },
+        [&] { return std::exchange(pulse, false); }, 1, {},
+        [&](int count, const auto&) { pulse = count == 2; });
+    ok &= expect(!pulse && progress == 0 && result.groups.empty() && result.totalDup == 0,
+                 "进入子目录时一次性取消，不能把已枚举的部分文件作为成功结果");
     return ok;
 }
 
@@ -174,7 +185,7 @@ bool testSizeAndSampleFiltering() {
 
 bool testSampleBoundaries() {
     TempDir temp;
-    const size_t sizes[] = {1, 4096, 12287, 12288, 12289, 1024 * 1024 + 17};
+    const size_t sizes[] = {1, 4096, 12287, 12288, 12289, 262143, 262144, 262145, 1024 * 1024 + 17};
     for (size_t size : sizes) {
         const auto prefix = std::to_wstring(size);
         std::string payload(size, 'X');
@@ -184,9 +195,40 @@ bool testSampleBoundaries() {
         writeFile(temp.path / (prefix + L"-different.bin"), payload);
     }
     const auto result = DuplicateScanner().scan(temp.path.wstring());
-    return expect(result.groups.size() == 6 && result.totalDup == 6,
+    return expect(result.groups.size() == std::size(sizes) && result.totalDup == std::size(sizes),
                   "small-file and sampling-boundary duplicates are correct") &&
-           expect(result.totalFiles == 18, "all boundary files are counted");
+           expect(result.totalFiles == 3 * std::size(sizes), "all boundary files are counted");
+}
+
+bool testOpenHandleReads() {
+    TempDir temp;
+    const auto path = temp.path / L"分块读取.bin";
+    writeFile(path, "");
+    bool ok = expect(MD5::hashFile(path.wstring()) == "d41d8cd98f00b204e9800998ecf8427e",
+                     "空文件的完整摘要正确");
+    std::string payload(1024 * 1024 + 17, 'z');
+    payload.front() = 'a';
+    payload.back() = 'b';
+    writeFile(path, payload);
+    MD5 reference;
+    reference.update(payload.data(), payload.size());
+    const auto expected = MD5::toHex(reference.finalize());
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return expect(false, "打开分块读取样本");
+    LARGE_INTEGER zero{}, position{};
+    ok &= expect(SetFilePointerEx(file, zero, nullptr, FILE_END) &&
+                 MD5::hashOpenFile(file, {}, payload.size()) == expected &&
+                 MD5::hashOpenFile(file, {}, payload.size()) == expected,
+                 "清理复核从同一句柄的开头重读，非整块尾部参与摘要计算");
+    const auto stopped = MD5::hashOpenFile(file, [&] {
+        return SetFilePointerEx(file, zero, &position, FILE_CURRENT) &&
+               position.QuadPart > 0 && position.QuadPart < static_cast<LONGLONG>(payload.size());
+    });
+    ok &= expect(stopped.empty() && position.QuadPart > 0 &&
+                 position.QuadPart < static_cast<LONGLONG>(payload.size()),
+                 "已读出部分数据时可取消，丢弃不完整摘要");
+    ok &= expect(CloseHandle(file) != FALSE, "清理复核不接管调用方句柄");
+    return ok;
 }
 
 bool testReadFailuresAndCancellation() {
@@ -328,6 +370,49 @@ bool testSmallBatchStaysSerial() {
                   "small batches avoid parallel thread overhead");
 }
 
+bool testMixedBatches() {
+    TempDir temp;
+    // 同时覆盖大小唯一、小文件重复、小文件不可读、采样唯一和同采样不同内容。
+    for (int i = 0; i < 80; ++i) {
+        const std::string contents(32 + i / 4, static_cast<char>('a' + i % 2));
+        writeFile(temp.path / (L"小文件-" + std::to_wstring(i)), contents);
+    }
+    const auto lockedPath = temp.path / L"小文件-0";
+    writeFile(temp.path / L"唯一大小", "xyz");
+    for (int i = 0; i < 8; ++i) {
+        std::string contents(1024 * 1024 + i / 4, 'L');
+        if (i % 4 == 2) contents[8192] = 'x';
+        if (i % 4 == 3) contents[0] = 'y';
+        writeFile(temp.path / (L"大文件-" + std::to_wstring(i)), contents);
+    }
+    HANDLE locked = CreateFileW(lockedPath.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (locked == INVALID_HANDLE_VALUE) return expect(false, "锁定混合样本中的一个小文件");
+    const auto serial = DuplicateScanner().scan(temp.path.wstring(), {}, {}, 1);
+    const auto caller = std::this_thread::get_id();
+    bool progressOk = true;
+    std::set<std::wstring> reported;
+    const auto parallel = DuplicateScanner().scan(temp.path.wstring(),
+        [&](int current, int total, const std::wstring& path) {
+            progressOk &= std::this_thread::get_id() == caller && total == 89 &&
+                reported.insert(path).second && current == static_cast<int>(reported.size());
+        }, {}, 4);
+    CloseHandle(locked);
+    bool ok = expect(sameGroups(serial, parallel) && parallel.groups.size() == 41 &&
+        parallel.totalDup == 41 && parallel.sampledFiles == 8 && parallel.hashedFiles == 86 &&
+        parallel.unreadable == 1 && serial.unreadable == 1,
+        "跨大小批次并行与串行结果一致，未读文件和采样相同的不同文件不进入重复组");
+    ok &= expect(progressOk && reported.size() == 89 && reported.count(lockedPath.wstring()) == 1,
+                 "混合扫描在调用线程为每个文件准确报告一次真实路径");
+    int reportedCount = 0;
+    const auto stopped = DuplicateScanner().scan(temp.path.wstring(),
+        [&](int, int, const std::wstring&) { ++reportedCount; },
+        [&] { return reportedCount >= 3; }, 4);
+    ok &= expect(reportedCount == 3 && stopped.groups.empty() && stopped.totalDup == 0 &&
+                 stopped.wastedBytes == 0 && filesAreClosed(temp.path),
+                 "并行小文件阶段取消后无残留结果或打开的文件");
+    return ok;
+}
+
 bool testScanOptions() {
     TempDir temp;
     writeFile(temp.path / L"原图.JPG", "1234");
@@ -402,9 +487,11 @@ int main() {
     ok &= testCancellationBeforeHashing();
     ok &= testSizeAndSampleFiltering();
     ok &= testSampleBoundaries();
+    ok &= testOpenHandleReads();
     ok &= testReadFailuresAndCancellation();
     ok &= testParallelHashingAndCallbacks();
     ok &= testSmallBatchStaysSerial();
+    ok &= testMixedBatches();
     ok &= testScanOptions();
     ok &= testDirectoryErrorsAndAbsolutePaths();
 

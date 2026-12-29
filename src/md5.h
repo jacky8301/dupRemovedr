@@ -5,11 +5,13 @@
 #include <array>
 #include <functional>
 #include <limits>
+#include <optional>
 
-/// Self-contained MD5 implementation (RFC 1321).
+/// 按 RFC 1321 实现的流式 MD5。
 class MD5 {
 public:
     using Digest = std::array<uint8_t, 16>;
+    enum class ReadMode { Full, Sample };
 
     MD5() { reset(); }
 
@@ -17,8 +19,12 @@ public:
     void update(const void* data, size_t length);
     Digest finalize();
 
-    /// Convert digest to hex string (lowercase, 32 chars)
+    /// 将摘要转换为 32 位小写十六进制字符串。
     static std::string toHex(const Digest& digest);
+
+    /// 扫描时直接比较定长摘要，只为最终重复组生成字符串。失败或取消返回空值。
+    static std::optional<Digest> readDigest(const std::wstring& filepath,
+        uint64_t expectedSize, ReadMode mode, const std::function<bool()>& isCancelled = {});
 
     /// 分块计算完整 MD5；读取失败、文件变化或取消时返回空字符串。
     static std::string hashFile(const std::wstring& filepath,

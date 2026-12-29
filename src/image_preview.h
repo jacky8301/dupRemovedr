@@ -19,11 +19,12 @@ struct PreviewImage {
     bool unsupported = false;
 };
 
-// 单个后台线程合并选择请求；只发布最新图片，不持有任何窗口或控件。
+// 首次选择文件时启动后台线程，只发布最新图片，不持有任何窗口或控件。
 class ImagePreview {
 public:
-    ImagePreview();
+    ImagePreview() = default;
     ~ImagePreview();
+    // 线程无法启动或已停止时返回 0。
     uint64_t select(const std::wstring& path);
     std::unique_ptr<PreviewImage> takeReady();
     void stop();
@@ -38,6 +39,6 @@ private:
     bool pending_ = false;
     bool stopping_ = false;
     std::unique_ptr<PreviewImage> ready_;
-    std::atomic_bool exited_{false};
+    std::atomic_bool exited_{true};
     std::thread worker_;
 };

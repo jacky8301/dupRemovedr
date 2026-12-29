@@ -2,16 +2,22 @@
 #include <algorithm>
 #include <stdexcept>
 
-static void cleanupThread(DlgData* d, std::vector<CleanupTask> tasks) {
+static void cleanupThread(DlgData* d, std::vector<CleanupTarget> targets) {
     const HRESULT comHr = CoInitializeEx(nullptr,
         COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     bool failed = FAILED(comHr);
     try {
-        if (!failed) for (const auto& task : tasks) {
-            if (d->cancelled.load()) break;
+        if (!failed) for (const auto& target : targets) {
+            // 只在处理当前项时复制路径。发布结果后不再访问该副本，界面可以安全更新暂存路径。
+            const auto task = target.snapshot();
             {
-                std::lock_guard<std::mutex> lock(d->cleanup.mutex);
+                std::unique_lock<std::mutex> lock(d->cleanup.mutex);
+                d->cleanup.spaceAvailable.wait(lock, [d] {
+                    return d->cancelled.load() || d->cleanup.outcomes.size() < CleanupProgress::batchLimit;
+                });
+                if (d->cancelled.load()) break;
                 d->cleanup.file = task.path;
+                d->cleanup.fileChanged = true;
             }
             std::wstring recoveryPath;
             bool recycled = false;
@@ -32,41 +38,45 @@ static void cleanupThread(DlgData* d, std::vector<CleanupTask> tasks) {
 }
 
 void cancelCleanup(HWND hDlg, DlgData& d) {
-    if (!d.cleaning || d.cancelled.exchange(true)) return;
+    if (!d.cleaning || d.cancelled.load()) return;
+    d.cancelWorker();
     SetDlgItemTextW(hDlg, IDC_STATUS, L"正在停止清理，等待当前文件处理完成…");
     EnableWindow(GetDlgItem(hDlg, IDC_DELETE_BTN), FALSE);
 }
 
 void refreshCleanup(HWND hDlg, DlgData& d) {
     if (!d.cleaning) return;
-    // 每次最多更新 512 行，避免积压结果长时间占用界面线程。
-    CleanupOutcome batch[512];
-    size_t count = 0;
+    // 交换预先分配的缓冲区，解锁后再更新界面，避免逐项复制暂存路径。
+    auto& batch = d.cleanup.batch;
     bool finished, failed;
     std::wstring file;
     {
         std::lock_guard<std::mutex> lock(d.cleanup.mutex);
-        count = (std::min)(std::size(batch), d.cleanup.outcomes.size() - d.cleanupApplied);
-        std::copy_n(d.cleanup.outcomes.begin() + d.cleanupApplied, count, batch);
-        finished = d.cleanup.finished && d.cleanupApplied + count == d.cleanup.outcomes.size();
+        if (d.cleanup.outcomes.empty() && !d.cleanup.fileChanged && !d.cleanup.finished) return;
+        batch.swap(d.cleanup.outcomes);
+        finished = d.cleanup.finished;
         failed = d.cleanup.failed;
         file = d.cleanup.file;
+        d.cleanup.fileChanged = false;
     }
-    for (size_t i = 0; i < count; ++i) {
-        const int id = static_cast<int>(batch[i].row);
-        d.results.record(id, batch[i].recycled, batch[i].recoveryPath);
-        if (batch[i].recycled) {
+    if (!batch.empty()) d.cleanup.spaceAvailable.notify_one();
+    bool refreshSelection = false;
+    for (auto& outcome : batch) {
+        const int id = static_cast<int>(outcome.row);
+        d.results.record(id, outcome.recycled, outcome.recoveryPath);
+        if (outcome.recycled) {
             ++d.cleanupSucceeded;
         } else {
             ++d.cleanupFailed;
-            if (!batch[i].recoveryPath.empty())
-                d.cleanupRecoveryPath = batch[i].recoveryPath;
+            if (!outcome.recoveryPath.empty())
+                d.cleanupRecoveryPath = std::move(outcome.recoveryPath);
         }
-        if (id == d.previewId)
-            selectPreview(hDlg, d, d.results.rowOf(id));
+        if (id == d.previewId) refreshSelection = true;
     }
-    d.cleanupApplied += count;
-    if (count) {
+    if (!batch.empty()) {
+        d.cleanupApplied += batch.size();
+        batch.clear();
+        if (refreshSelection) selectPreview(hDlg, d, d.results.rowOf(d.previewId));
         setSummary(hDlg, d.results.scan());
         updateSelection(hDlg, d);
     }
@@ -98,14 +108,18 @@ void startCleanup(HWND hDlg, DlgData& d) {
     if (d.busy() || d.results.selection().count == 0) return;
     if (d.worker.joinable()) d.worker.join();
     try {
-        auto tasks = d.results.tasks();
-        if (tasks.empty()) return;
+        auto targets = d.results.cleanupTargets();
+        if (targets.empty()) return;
+        const size_t capacity = (std::min)(targets.size(), CleanupProgress::batchLimit);
         d.cleanup.outcomes.clear();
-        d.cleanup.outcomes.reserve(tasks.size());
+        d.cleanup.outcomes.reserve(capacity);
+        d.cleanup.batch.clear();
+        d.cleanup.batch.reserve(capacity);
         d.cleanup.file.clear();
+        d.cleanup.fileChanged = false;
         d.cleanup.finished = false;
         d.cleanup.failed = false;
-        d.cleanupTotal = tasks.size();
+        d.cleanupTotal = targets.size();
         d.cleanupApplied = d.cleanupSucceeded = d.cleanupFailed = 0;
         d.cleanupRecoveryPath.clear();
         d.cancelled.store(false);
@@ -118,7 +132,7 @@ void startCleanup(HWND hDlg, DlgData& d) {
         updateScanControls(hDlg, &d);
         if (!SetTimer(hDlg, CLEANUP_TIMER, 80, nullptr))
             throw std::runtime_error("cleanup timer");
-        d.worker = std::thread(cleanupThread, &d, std::move(tasks));
+        d.worker = std::thread(cleanupThread, &d, std::move(targets));
     } catch (...) {
         KillTimer(hDlg, CLEANUP_TIMER);
         d.cleaning = false;
